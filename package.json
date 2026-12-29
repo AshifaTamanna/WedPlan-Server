@@ -1,0 +1,24 @@
+{
+  "name": "evervow-backend",
+  "version": "1.0.0",
+  "description": "EverVow Backend API",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "jose": "^6.3.1",
+    "mongodb": "^8.0.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.15"
+  }
+}
