@@ -1023,6 +1023,7 @@ async function getVendorSubscription(vendor) {
 
   return {
     currentPlan: plan,
+    premiumCurrency: "USD",
     subscriptionStatus:
       plan === "premium"
         ? "active"
