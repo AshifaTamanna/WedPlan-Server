@@ -65,8 +65,8 @@ test("only approved active vendor services appear publicly", () => {
 test("service slot limits are enforced for free and premium plans", () => {
   assert.equal(canCreateVendorService(freeServiceLimit - 1, "free"), true);
   assert.equal(canCreateVendorService(freeServiceLimit, "free"), false);
-  assert.equal(canCreateVendorService(premiumServiceLimit - 1, "premium"), true);
-  assert.equal(canCreateVendorService(premiumServiceLimit, "premium"), false);
+  assert.equal(canCreateVendorService(freeServiceLimit, "premium"), true);
+  assert.equal(canCreateVendorService(freeServiceLimit * 20, "premium"), true);
 });
 
 test("downgrading is blocked while service usage exceeds the free plan", () => {

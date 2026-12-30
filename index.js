@@ -5,6 +5,8 @@ import { betterAuth } from "better-auth";
 import { APIError } from "better-auth/api";
 import { fromNodeHeaders, toNodeHandler } from "better-auth/node";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
+import Stripe from "stripe";
+import { randomUUID } from "crypto";
 import "dotenv/config";
 import { seedServiceCatalog } from "./service-catalog.js";
 import { canCustomerCancelBooking } from "./booking-policy.js";
@@ -27,6 +29,10 @@ const {
   BETTER_AUTH_SECRET,
   BETTER_AUTH_URL,
 } = process.env;
+
+const stripe = process.env.STRIPE_SECRET_KEY
+  ? new Stripe(process.env.STRIPE_SECRET_KEY)
+  : null;
 
 if (!BETTER_AUTH_DB_URL) {
   throw new Error('BETTER_AUTH_DB_URL must be set in the environment.');
@@ -144,6 +150,310 @@ await provisionInitialAdmin();
 
 app.use(cors({ origin: frontendUrl, credentials: true }));
 app.all("/api/auth/*splat", toNodeHandler(auth));
+
+app.post(
+  "/api/stripe/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
+      res.status(503).json({ error: "Stripe webhook is not configured." });
+      return;
+    }
+
+    const signature = req.headers["stripe-signature"];
+    let event;
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        signature,
+        process.env.STRIPE_WEBHOOK_SECRET,
+      );
+    } catch (error) {
+      res.status(400).json({
+        error:
+          error instanceof Error
+            ? `Webhook verification failed: ${error.message}`
+            : "Webhook verification failed.",
+      });
+      return;
+    }
+
+    const eventId = event.id;
+    const eventProcessed = await db.collection("paymentEvents").findOne({
+      eventId,
+    });
+    if (eventProcessed) {
+      res.status(200).json({ received: true, duplicate: true });
+      return;
+    }
+
+    if (event.type === "checkout.session.completed") {
+      const session = event.data.object;
+      const transactionId = session.metadata?.transactionId;
+      const vendorId = session.metadata?.vendorId;
+      const paymentStatus =
+        session.payment_status === "paid" ? "successful" : "pending";
+
+      if (transactionId || session.id) {
+        const paymentIntent =
+          typeof session.payment_intent === "string"
+            ? session.payment_intent
+            : session.payment_intent?.id ?? null;
+        const amountBdt =
+          typeof session.amount_total === "number"
+            ? session.amount_total / 100
+            : 0;
+        const currency = (session.currency ?? "bdt").toUpperCase();
+        const now = new Date();
+        const durationMonths = Math.max(
+          1,
+          Number.parseInt(
+            String(process.env.STRIPE_PREMIUM_DURATION_MONTHS ?? "1"),
+            10,
+          ) || 1,
+        );
+        const expiresAt =
+          paymentStatus === "successful"
+            ? new Date(
+                now.getFullYear(),
+                now.getMonth() + durationMonths,
+                now.getDate(),
+                now.getHours(),
+                now.getMinutes(),
+                now.getSeconds(),
+              )
+            : null;
+
+        await db.collection("transactions").updateOne(
+          {
+            $or: [
+              ...(transactionId ? [{ id: transactionId }] : []),
+              { stripeSessionId: session.id },
+            ],
+          },
+          {
+            $set: {
+              id: transactionId ?? session.id,
+              stripeSessionId: session.id,
+              stripePaymentIntentId: paymentIntent,
+              stripeEventId: eventId,
+              subscriptionPlan: "premium",
+              plan: "premium",
+              amountBdt,
+              currency,
+              paymentStatus,
+              status: paymentStatus,
+              paymentMethod: "Stripe",
+              gatewayReference: session.id,
+              transactionDate: now,
+              completedAt:
+                paymentStatus === "successful" ? now : null,
+              subscriptionStartDate:
+                paymentStatus === "successful" ? now : null,
+              subscriptionExpiresAt: expiresAt,
+              vendorId: vendorId ?? null,
+              vendorEmail:
+                session.customer_details?.email ??
+                session.customer_email ??
+                "",
+              updatedAt: now,
+            },
+            $setOnInsert: {
+              createdAt: now,
+            },
+          },
+          { upsert: transactionId ? false : true },
+        );
+
+        if (
+          paymentStatus === "successful" &&
+          vendorId &&
+          ObjectId.isValid(vendorId)
+        ) {
+          await db.collection("vendorProfiles").updateOne(
+            { vendorId },
+            {
+              $set: {
+                plan: "premium",
+                subscriptionPlan: "premium",
+                subscriptionStatus: "active",
+                subscriptionExpiresAt: expiresAt,
+                updatedAt: now,
+              },
+              $setOnInsert: { vendorId, createdAt: now },
+            },
+            { upsert: true },
+          );
+          await db.collection("user").updateOne(
+            { _id: new ObjectId(vendorId) },
+            {
+              $set: {
+                subscriptionPlan: "premium",
+                subscriptionStatus: "active",
+                subscriptionExpiresAt: expiresAt,
+              },
+            },
+          );
+        }
+      }
+    }
+
+    if (event.type === "checkout.session.expired") {
+      const session = event.data.object;
+      await db.collection("transactions").updateOne(
+        {
+          $or: [
+            { stripeSessionId: session.id },
+            ...(session.metadata?.transactionId
+              ? [{ id: session.metadata.transactionId }]
+              : []),
+          ],
+        },
+        {
+          $set: {
+            status: "expired",
+            paymentStatus: "expired",
+            stripeEventId: eventId,
+            updatedAt: new Date(),
+          },
+        },
+      );
+    }
+
+    if (event.type === "checkout.session.async_payment_failed") {
+      const session = event.data.object;
+      await db.collection("transactions").updateOne(
+        {
+          $or: [
+            { stripeSessionId: session.id },
+            ...(session.metadata?.transactionId
+              ? [{ id: session.metadata.transactionId }]
+              : []),
+          ],
+        },
+        {
+          $set: {
+            status: "failed",
+            paymentStatus: "failed",
+            stripeEventId: eventId,
+            updatedAt: new Date(),
+          },
+        },
+      );
+    }
+
+    if (event.type === "checkout.session.async_payment_succeeded") {
+      const session = event.data.object;
+      const vendorId = session.metadata?.vendorId ?? null;
+      const transactionId = session.metadata?.transactionId ?? null;
+      if (session.payment_status === "paid" && vendorId && ObjectId.isValid(vendorId)) {
+        const now = new Date();
+        await db.collection("transactions").updateOne(
+          {
+            $or: [
+              { stripeSessionId: session.id },
+              ...(transactionId ? [{ id: transactionId }] : []),
+            ],
+          },
+          {
+            $set: {
+              status: "successful",
+              paymentStatus: "successful",
+              paymentMethod: "Stripe",
+              subscriptionPlan: "premium",
+              plan: "premium",
+              amountBdt:
+                typeof session.amount_total === "number"
+                  ? session.amount_total / 100
+                  : 0,
+              currency: (session.currency ?? "bdt").toUpperCase(),
+              stripeSessionId: session.id,
+              stripeEventId: eventId,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        );
+        await db.collection("vendorProfiles").updateOne(
+          { vendorId },
+          {
+            $set: {
+              plan: "premium",
+              subscriptionPlan: "premium",
+              subscriptionStatus: "active",
+              updatedAt: now,
+            },
+          },
+        );
+      }
+    }
+
+    if (
+      event.type === "customer.subscription.deleted" ||
+      event.type === "customer.subscription.updated"
+    ) {
+      const subscription = event.data.object;
+      const vendorId =
+        subscription.metadata?.vendorId ?? null;
+      if (vendorId && ObjectId.isValid(vendorId)) {
+        const cancelled =
+          event.type === "customer.subscription.deleted" ||
+          subscription.status === "canceled" ||
+          subscription.status === "cancelled";
+        const expiresAt =
+          typeof subscription.current_period_end === "number"
+            ? new Date(subscription.current_period_end * 1000)
+            : null;
+        if (cancelled) {
+          await db.collection("vendorProfiles").updateOne(
+            { vendorId },
+            {
+              $set: {
+                plan: "free",
+                subscriptionPlan: "free",
+                subscriptionStatus: "cancelled",
+                subscriptionExpiresAt: null,
+                updatedAt: new Date(),
+              },
+            },
+          );
+          await db.collection("user").updateOne(
+            { _id: new ObjectId(vendorId) },
+            {
+              $set: {
+                subscriptionPlan: "free",
+                subscriptionStatus: "cancelled",
+                subscriptionExpiresAt: null,
+              },
+            },
+          );
+        } else if (expiresAt) {
+          await db.collection("vendorProfiles").updateOne(
+            { vendorId },
+            {
+              $set: {
+                plan: "premium",
+                subscriptionPlan: "premium",
+                subscriptionStatus: "active",
+                subscriptionExpiresAt: expiresAt,
+                updatedAt: new Date(),
+              },
+            },
+          );
+        }
+      }
+    }
+
+    await db.collection("paymentEvents").insertOne({
+      eventId,
+      eventType: event.type,
+      processedAt: new Date(),
+    });
+
+    res.status(200).json({ received: true });
+  },
+);
+
 app.use(express.json());
 
 async function getCustomer(req, res) {
@@ -189,6 +499,317 @@ async function getVendor(req, res) {
 
   return session.user;
 }
+
+app.post("/api/payment/cancel", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+  if (!stripe) {
+    res.status(503).json({ error: "Stripe verification is not configured." });
+    return;
+  }
+
+  const sessionId =
+    typeof req.body?.sessionId === "string"
+      ? req.body.sessionId.trim()
+      : "";
+  if (!sessionId) {
+    res.status(400).json({ error: "A valid Stripe checkout session is required." });
+    return;
+  }
+
+  try {
+    const checkoutSession = await stripe.checkout.sessions.retrieve(sessionId);
+    const vendorId = checkoutSession.metadata?.vendorId ?? null;
+    if (vendorId !== vendor.id) {
+      res.status(403).json({
+        error: "This checkout session does not belong to your vendor account.",
+      });
+      return;
+    }
+
+    let status = "cancelled";
+    if (checkoutSession.status === "expired") status = "expired";
+    if (
+      checkoutSession.status === "complete" &&
+      checkoutSession.payment_status === "paid"
+    ) {
+      status = "successful";
+    }
+
+    if (status !== "successful") {
+      await db.collection("transactions").updateOne(
+        {
+          $or: [
+            { stripeSessionId: sessionId },
+            ...(checkoutSession.metadata?.transactionId
+              ? [{ id: checkoutSession.metadata.transactionId }]
+              : []),
+          ],
+          vendorId: vendor.id,
+        },
+        {
+          $set: {
+            status,
+            paymentStatus: status,
+            stripeSessionId: sessionId,
+            updatedAt: new Date(),
+          },
+        },
+      );
+    }
+
+    res.json({
+      status,
+      stripeStatus: checkoutSession.status,
+      paymentStatus: checkoutSession.payment_status,
+    });
+  } catch (error) {
+    res.status(502).json({
+      error:
+        error instanceof Error
+          ? "Stripe could not reconcile this checkout session."
+          : "Stripe could not reconcile this checkout session.",
+    });
+  }
+});
+
+app.post("/api/payment/verify", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+  if (!stripe) {
+    res.status(503).json({ error: "Stripe verification is not configured." });
+    return;
+  }
+
+  const sessionId =
+    typeof req.body?.sessionId === "string"
+      ? req.body.sessionId.trim()
+      : "";
+  if (!sessionId) {
+    res.status(400).json({ error: "A valid Stripe checkout session is required." });
+    return;
+  }
+
+  try {
+    const checkoutSession = await stripe.checkout.sessions.retrieve(sessionId, {
+      expand: ["line_items", "payment_intent"],
+    });
+    const vendorId = checkoutSession.metadata?.vendorId ?? null;
+    if (vendorId !== vendor.id) {
+      res.status(403).json({
+        error: "This checkout session does not belong to your vendor account.",
+      });
+      return;
+    }
+
+    const transactionId =
+      checkoutSession.metadata?.transactionId ?? null;
+    const paid =
+      checkoutSession.status === "complete" &&
+      checkoutSession.payment_status === "paid";
+    const customerEmail =
+      checkoutSession.customer_details?.email ??
+      checkoutSession.customer_email ??
+      vendor.email;
+    const paymentIntent =
+      typeof checkoutSession.payment_intent === "string"
+        ? checkoutSession.payment_intent
+        : checkoutSession.payment_intent?.id ?? null;
+
+    if (paid && transactionId) {
+      await db.collection("transactions").updateOne(
+        { id: transactionId, vendorId: vendor.id },
+        {
+          $set: {
+            stripeSessionId: checkoutSession.id,
+            stripePaymentIntentId: paymentIntent,
+            paymentStatus: "verification_pending",
+            status: "verification_pending",
+            updatedAt: new Date(),
+          },
+        },
+      );
+    }
+
+    const transaction =
+      transactionId
+        ? await db.collection("transactions").findOne({
+            id: transactionId,
+            vendorId: vendor.id,
+          })
+        : null;
+    const webhookConfirmed =
+      transaction?.status === "successful" ||
+      transaction?.paymentStatus === "successful";
+
+    res.json({
+      status: checkoutSession.status,
+      customer_email: customerEmail,
+      metadata: checkoutSession.metadata ?? {},
+      payment_intent: paymentIntent,
+      payment_status: checkoutSession.payment_status,
+      transactionId,
+      subscriptionPlan: "premium",
+      amountBdt:
+        transaction?.amountBdt ??
+        transaction?.amount ??
+        Number(process.env.STRIPE_PREMIUM_PRICE_BDT) ??
+        0,
+      currency: transaction?.currency ?? "BDT",
+      paid: webhookConfirmed,
+      verificationPending: paid && !webhookConfirmed,
+      webhookConfirmed,
+    });
+  } catch (error) {
+    res.status(502).json({
+      error:
+        error instanceof Error
+          ? "Stripe could not verify this checkout session."
+          : "Stripe could not verify this checkout session.",
+    });
+  }
+});
+
+app.post("/api/vendor/checkout-session", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+  if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
+    res.status(501).json({
+      error: "Stripe checkout is not configured.",
+    });
+    return;
+  }
+  const existingProfile = await db
+    .collection("vendorProfiles")
+    .findOne({ vendorId: vendor.id });
+  const existingExpiry =
+    existingProfile?.subscriptionExpiresAt instanceof Date
+      ? existingProfile.subscriptionExpiresAt
+      : existingProfile?.subscriptionExpiresAt
+        ? new Date(existingProfile.subscriptionExpiresAt)
+        : null;
+  if (
+    existingProfile?.plan === "premium" &&
+    (!existingExpiry || existingExpiry.getTime() > Date.now())
+  ) {
+    res.status(409).json({
+      error: "Your vendor account already has an active Premium subscription.",
+    });
+    return;
+  }
+
+  const premiumPriceBdt = Number(process.env.STRIPE_PREMIUM_PRICE_BDT);
+  if (!Number.isFinite(premiumPriceBdt) || premiumPriceBdt <= 0) {
+    res.status(501).json({
+      error: "Premium subscription price is not configured.",
+    });
+    return;
+  }
+  const premiumPriceId =
+    process.env.STRIPE_PREMIUM_PRICE_ID ||
+    "price_1UsTMb8k25QcZ7rv7ojOROPb";
+  let stripePrice;
+  try {
+    stripePrice = await stripe.prices.retrieve(premiumPriceId);
+  } catch {
+    res.status(502).json({
+      error: "The configured Stripe Premium Price ID could not be retrieved.",
+    });
+    return;
+  }
+  if (
+    !stripePrice.active ||
+    stripePrice.type !== "recurring" && stripePrice.type !== "one_time"
+  ) {
+    res.status(502).json({
+      error: "The configured Stripe Premium Price is not available.",
+    });
+    return;
+  }
+
+  const profile = await db.collection("vendorProfiles").findOne({
+    vendorId: vendor.id,
+  });
+  const transactionId = `wp_${randomUUID()}`;
+  const now = new Date();
+  const premiumAmount =
+    typeof stripePrice.unit_amount === "number"
+      ? stripePrice.unit_amount / 100
+      : premiumPriceBdt;
+  const premiumCurrency = (stripePrice.currency ?? "usd").toUpperCase();
+  await db.collection("transactions").insertOne({
+    id: transactionId,
+    vendorId: vendor.id,
+    vendorName: profile?.businessName ?? vendor.name,
+    vendorEmail: vendor.email,
+    subscriptionPlan: "premium",
+    plan: "premium",
+    amountBdt: premiumAmount,
+    amount: premiumAmount,
+    currency: premiumCurrency,
+    status: "pending",
+    paymentStatus: "pending",
+    paymentMethod: "Stripe",
+    gatewayReference: "",
+    stripeSessionId: "",
+    stripePaymentIntentId: null,
+    stripeEventId: null,
+    transactionDate: now,
+    subscriptionStartDate: null,
+    subscriptionExpiresAt: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  try {
+    const checkoutSession = await stripe.checkout.sessions.create({
+      mode: "payment",
+      integration_identifier: "ph0011",
+      customer_email: vendor.email,
+      line_items: [
+        {
+          quantity: 1,
+          price: premiumPriceId,
+        },
+      ],
+      success_url: `${frontendUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${frontendUrl}/payment/cancel?session_id={CHECKOUT_SESSION_ID}`,
+      metadata: {
+        vendorId: vendor.id,
+        transactionId,
+      },
+    });
+
+    await db.collection("transactions").updateOne(
+      { id: transactionId },
+      {
+        $set: {
+          gatewayReference: checkoutSession.id,
+          stripeSessionId: checkoutSession.id,
+          updatedAt: new Date(),
+        },
+      },
+    );
+    res.json({ url: checkoutSession.url });
+  } catch (error) {
+    await db.collection("transactions").updateOne(
+      { id: transactionId },
+      {
+        $set: {
+          status: "failed",
+          completedAt: new Date(),
+          updatedAt: new Date(),
+        },
+      },
+    );
+    res.status(502).json({
+      error:
+        error instanceof Error
+          ? "Stripe could not create the checkout session."
+          : "Stripe could not create the checkout session.",
+    });
+  }
+});
 
 async function getAdmin(req, res) {
   const session = await auth.api.getSession({
@@ -277,10 +898,46 @@ async function getVendorProfile(vendor) {
   const profile = await db
     .collection("vendorProfiles")
     .findOne({ vendorId: vendor.id });
+  const expiresAt =
+    profile?.subscriptionExpiresAt instanceof Date
+      ? profile.subscriptionExpiresAt
+      : profile?.subscriptionExpiresAt
+        ? new Date(profile.subscriptionExpiresAt)
+        : null;
+  const premiumExpired =
+    profile?.plan === "premium" &&
+    expiresAt &&
+    expiresAt.getTime() <= Date.now();
+  if (premiumExpired) {
+    await db.collection("vendorProfiles").updateOne(
+      { vendorId: vendor.id },
+      {
+        $set: {
+          plan: "free",
+          subscriptionStatus: "expired",
+          updatedAt: new Date(),
+        },
+      },
+    );
+    await db.collection("user").updateOne(
+      { _id: new ObjectId(vendor.id) },
+      {
+        $set: {
+          subscriptionPlan: "free",
+          subscriptionStatus: "expired",
+          subscriptionExpiresAt: null,
+        },
+      },
+    );
+  }
+  const activeProfile =
+    premiumExpired
+      ? { ...profile, plan: "free", subscriptionStatus: "expired" }
+      : profile;
 
   return {
     vendorId: vendor.id,
-    ownerName: profile?.ownerName ?? vendor.name,
+    ownerName: activeProfile?.ownerName ?? vendor.name,
     email: vendor.email,
     phoneNumber: profile?.phoneNumber ?? vendor.phoneNumber ?? "",
     businessName: profile?.businessName ?? "",
@@ -295,9 +952,17 @@ async function getVendorProfile(vendor) {
       : null,
     profileImageAssetId: profile?.profileImageAssetId ?? null,
     businessLogoAssetId: profile?.businessLogoAssetId ?? null,
-    plan: profile?.plan === "premium" ? "premium" : "free",
-    createdAt: profile?.createdAt ?? null,
-    updatedAt: profile?.updatedAt ?? null,
+    plan: activeProfile?.plan === "premium" ? "premium" : "free",
+    subscriptionStatus:
+      activeProfile?.plan === "premium"
+        ? activeProfile?.subscriptionStatus ?? "active"
+        : activeProfile?.subscriptionStatus ?? "free",
+    subscriptionExpiresAt:
+      activeProfile?.plan === "premium"
+        ? activeProfile?.subscriptionExpiresAt ?? null
+        : null,
+    createdAt: activeProfile?.createdAt ?? null,
+    updatedAt: activeProfile?.updatedAt ?? null,
   };
 }
 
@@ -307,18 +972,80 @@ async function getVendorSubscription(vendor) {
     db.collection("services").find({ vendorId: vendor.id }).toArray(),
   ]);
   const usedSlots = vendorServices.filter(isPublicService).length;
-  const plan = profile?.plan === "premium" ? "premium" : "free";
-  const limit = plan === "premium" ? premiumServiceLimit : freeServiceLimit;
+  const expiresAt =
+    profile?.subscriptionExpiresAt instanceof Date
+      ? profile.subscriptionExpiresAt
+      : profile?.subscriptionExpiresAt
+        ? new Date(profile.subscriptionExpiresAt)
+        : null;
+  const premiumExpired =
+    profile?.plan === "premium" &&
+    expiresAt &&
+    expiresAt.getTime() <= Date.now();
+  const plan =
+    profile?.plan === "premium" && !premiumExpired
+      ? "premium"
+      : "free";
+  if (premiumExpired) {
+    await db.collection("vendorProfiles").updateOne(
+      { vendorId: vendor.id },
+      {
+        $set: {
+          plan: "free",
+          subscriptionStatus: "expired",
+          subscriptionExpiresAt: null,
+          updatedAt: new Date(),
+        },
+      },
+    );
+    await db.collection("user").updateOne(
+      { _id: new ObjectId(vendor.id) },
+      {
+        $set: {
+          subscriptionPlan: "free",
+          subscriptionStatus: "expired",
+          subscriptionExpiresAt: null,
+        },
+      },
+    );
+  }
+  const limit = plan === "premium" ? null : freeServiceLimit;
+  const premiumPriceBdt = Number(process.env.STRIPE_PREMIUM_PRICE_BDT);
+  const configuredPremiumPrice =
+    Number.isFinite(premiumPriceBdt) && premiumPriceBdt > 0
+      ? premiumPriceBdt
+      : null;
+  const paymentAvailable = Boolean(
+    stripe &&
+      process.env.STRIPE_WEBHOOK_SECRET &&
+      configuredPremiumPrice,
+  );
 
   return {
     currentPlan: plan,
+    subscriptionStatus:
+      plan === "premium"
+        ? "active"
+        : premiumExpired
+          ? "expired"
+          : "free",
+    subscriptionExpiresAt:
+      plan === "premium" && expiresAt
+        ? expiresAt.toISOString()
+        : null,
     planPriceBdt: plan === "free" ? 0 : null,
-    premiumPriceBdt: null,
+    premiumPriceBdt: configuredPremiumPrice,
     serviceLimit: limit,
     serviceSlotsUsed: usedSlots,
-    serviceSlotsRemaining: Math.max(0, limit - usedSlots),
-    planValidity: plan === "free" ? "No expiry" : "Not configured",
-    paymentAvailable: false,
+    serviceSlotsRemaining:
+      limit === null ? null : Math.max(0, limit - usedSlots),
+    planValidity:
+      plan === "free"
+        ? "No expiry"
+        : expiresAt
+          ? expiresAt.toLocaleString("en-BD")
+          : "Not configured",
+    paymentAvailable,
     plans: [
       {
         id: "free",
@@ -328,7 +1055,7 @@ async function getVendorSubscription(vendor) {
       },
       {
         id: "premium",
-        priceBdt: null,
+        priceBdt: configuredPremiumPrice,
         serviceLimit: premiumServiceLimit,
         validity: "Pricing and billing period not configured",
       },
@@ -938,6 +1665,26 @@ app.post("/api/vendor/services", async (req, res) => {
     res.status(400).json({ error: "Enter valid service details and pricing." });
     return;
   }
+  if (
+    input.availability === "active" &&
+    !isPublicService(existing)
+  ) {
+    const profile = await getVendorProfile(vendor);
+    const vendorServices = await services
+      .find({ vendorId: vendor.id })
+      .toArray();
+    const activeCount = vendorServices.filter(isPublicService).length;
+    if (
+      profile.plan !== "premium" &&
+      activeCount >= freeServiceLimit
+    ) {
+      res.status(409).json({
+        error:
+          "Your Free plan allows 3 active services. Pause one active service or upgrade to Premium.",
+      });
+      return;
+    }
+  }
 
   const imageAssetIds = await getOwnedAssets(
     vendor.id,
@@ -965,7 +1712,10 @@ app.post("/api/vendor/services", async (req, res) => {
   const usedSlots = vendorServices.filter(isPublicService).length;
   if (!canCreateVendorService(usedSlots, profile.plan)) {
     res.status(409).json({
-      error: `Your ${profile.plan} plan allows ${profile.plan === "premium" ? premiumServiceLimit : freeServiceLimit} services. Manage your plan to add another.`,
+      error:
+        profile.plan === "premium"
+          ? "Your Premium plan supports unlimited active services."
+          : "Your Free plan allows 3 active services. Upgrade to Premium or pause one active service.",
     });
     return;
   }
@@ -1677,12 +2427,26 @@ app.get("/api/admin/transactions", async (req, res) => {
       profileImage:
         profile?.profileImageAssetId ? assetUrl(profile.profileImageAssetId) : null,
       plan: item.plan ?? "free",
+      subscriptionPlan: item.subscriptionPlan ?? item.plan ?? "free",
       amountBdt: Number(item.amountBdt ?? item.amount ?? 0),
-      status: ["successful", "pending", "failed"].includes(item.status)
-        ? item.status
-        : "pending",
+      currency: item.currency ?? "BDT",
+      status: (() => {
+        const rawStatus =
+          item.paymentStatus ??
+          item.status ??
+          "pending";
+        if (rawStatus === "successful") return "successful";
+        if (rawStatus === "cancelled" || rawStatus === "canceled")
+          return "cancelled";
+        if (rawStatus === "failed") return "failed";
+        if (rawStatus === "expired") return "expired";
+        return "pending";
+      })(),
       paymentMethod: item.paymentMethod ?? item.method ?? "Not recorded",
       gatewayReference: item.gatewayReference ?? item.reference ?? item.transactionRef ?? "",
+      stripeSessionId: item.stripeSessionId ?? "",
+      stripePaymentIntentId: item.stripePaymentIntentId ?? null,
+      stripeEventId: item.stripeEventId ?? null,
       completedAt: item.completedAt ?? item.paidAt ?? null,
       createdAt: item.createdAt ?? null,
     };
@@ -1697,9 +2461,11 @@ app.get("/api/admin/transactions", async (req, res) => {
       !search ||
       item.id.toLowerCase().includes(search) ||
       item.vendorName.toLowerCase().includes(search) ||
-      item.vendorEmail.toLowerCase().includes(search);
+        item.vendorEmail.toLowerCase().includes(search) ||
+        item.stripeSessionId.toLowerCase().includes(search);
     const matchesStatus =
-      status === "all" || ["successful", "pending", "failed"].includes(status)
+      status === "all" ||
+      ["successful", "pending", "cancelled", "failed", "expired"].includes(status)
         ? status === "all" || item.status === status
         : true;
     const matchesPlan =
@@ -1732,7 +2498,9 @@ app.get("/api/admin/transactions", async (req, res) => {
 
   const successful = normalized.filter((item) => item.status === "successful");
   const pending = normalized.filter((item) => item.status === "pending");
+  const cancelled = normalized.filter((item) => item.status === "cancelled");
   const failed = normalized.filter((item) => item.status === "failed");
+  const expired = normalized.filter((item) => item.status === "expired");
   const revenue = successful.reduce((total, item) => total + item.amountBdt, 0);
 
   const revenueBuckets = (days) => {
@@ -1788,13 +2556,18 @@ app.get("/api/admin/transactions", async (req, res) => {
       totalTransactions: normalized.length,
       successfulPayments: successful.length,
       pendingPayments: pending.length,
+      cancelledPayments: cancelled.length,
+      failedPayments: failed.length,
+      expiredPayments: expired.length,
       totalRevenue: revenue,
     },
     analytics: {
       statusDistribution: [
         { name: "Successful", value: successful.length },
         { name: "Pending", value: pending.length },
+        { name: "Cancelled", value: cancelled.length },
         { name: "Failed", value: failed.length },
+        { name: "Expired", value: expired.length },
       ],
       revenue: {
         last7Days: revenueBuckets(7),
@@ -2005,6 +2778,34 @@ app.patch("/api/admin/services/:serviceId/availability", async (req, res) => {
   if ((existing.approvalStatus ?? "approved") !== "approved") {
     res.status(409).json({ error: "Only approved services can be published." });
     return;
+  }
+  if (availability === "active" && !isPublicService(existing)) {
+    const vendor = existing.vendorId
+      ? await db.collection("user").findOne({
+          _id: ObjectId.isValid(existing.vendorId)
+            ? new ObjectId(existing.vendorId)
+            : existing.vendorId,
+        })
+      : null;
+    if (vendor) {
+      const profile = await getVendorProfile(vendor);
+      if (profile.plan !== "premium") {
+        const vendorServices = await db
+          .collection("services")
+          .find({ vendorId: existing.vendorId })
+          .toArray();
+        if (
+          vendorServices.filter(isPublicService).length >=
+          freeServiceLimit
+        ) {
+          res.status(409).json({
+            error:
+              "The vendor is on the Free plan and already has 3 active services.",
+          });
+          return;
+        }
+      }
+    }
   }
   await db.collection("services").updateOne(
     { _id: existing._id },

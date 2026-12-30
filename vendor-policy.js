@@ -8,7 +8,7 @@ export const vendorServiceCategories = [
 ];
 
 export const freeServiceLimit = 3;
-export const premiumServiceLimit = 10;
+export const premiumServiceLimit = null;
 
 export function canManageVendorService(service, vendorId) {
   return service.vendorId === vendorId;
@@ -32,8 +32,7 @@ export function isPublicService(service) {
 }
 
 export function canCreateVendorService(usedSlots, plan) {
-  const limit = plan === "premium" ? premiumServiceLimit : freeServiceLimit;
-  return usedSlots < limit;
+  return plan === "premium" || usedSlots < freeServiceLimit;
 }
 
 export function canDowngradeVendorPlan(usedSlots, currentPlan) {
