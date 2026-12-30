@@ -3,7 +3,7 @@ export const serviceCatalog = [
     id: "lumiere-editorial-film-photo",
     category: "Photography",
     name: "Lumiere Editorial Film & Photo",
-    location: "Napa Valley, CA",
+    location: "Dhaka, Bangladesh",
     vendor: "Clara Vance Studio",
     initials: "CV",
     price: "$3,850",
@@ -27,9 +27,9 @@ export const serviceCatalog = [
         "800+ curated & color-graded images",
         "48-hour sneak peek gallery",
       ],
-      vendorSince: "Member since 2023 · Napa Valley, CA",
+      vendorSince: "Member since 2023 · Dhaka, Bangladesh",
       vendorDescription:
-        "Published in editorial bridal journals across California and Tuscany, specializing in intimate estate weddings.",
+        "Published in leading wedding publications across Bangladesh, specializing in intimate estate weddings.",
       vendorStats: "48 Completed Weddings",
     },
   },
@@ -37,7 +37,7 @@ export const serviceCatalog = [
     id: "villa-aurelia-historic-courtyard",
     category: "Venues",
     name: "Villa Aurelia Historic Courtyard",
-    location: "Santa Barbara, CA",
+    location: "Chattogram, Bangladesh",
     vendor: "Alina Estates",
     initials: "AE",
     price: "$8,500",
@@ -51,7 +51,7 @@ export const serviceCatalog = [
     id: "atelier-botanica-bespoke-florals",
     category: "Decoration",
     name: "Atelier Botanica Bespoke Florals",
-    location: "San Francisco, CA",
+    location: "Dhaka, Bangladesh",
     vendor: "Marcel Thomas Design",
     initials: "MT",
     price: "$2,900",
@@ -64,7 +64,7 @@ export const serviceCatalog = [
     id: "saffron-sage-fine-catering",
     category: "Catering",
     name: "Saffron & Sage Fine Catering",
-    location: "Carmel-by-the-Sea, CA",
+    location: "Sylhet, Bangladesh",
     vendor: "Laurent Culinary",
     initials: "LC",
     price: "$4,600",
@@ -77,7 +77,7 @@ export const serviceCatalog = [
     id: "soleil-bridal-hair-makeup",
     category: "Makeup",
     name: "Soleil Bridal Hair & Makeup",
-    location: "Los Angeles, CA",
+    location: "Gazipur, Bangladesh",
     vendor: "Camille Cho Beauty",
     initials: "CC",
     price: "$1,450",
@@ -90,7 +90,7 @@ export const serviceCatalog = [
     id: "maison-celine-bridal-atelier",
     category: "Wedding Fashion",
     name: "Maison Celine Bridal Atelier",
-    location: "New York, NY",
+    location: "Cox's Bazar, Bangladesh",
     vendor: "Maison Celine",
     initials: "MC",
     price: "$3,200",
@@ -103,21 +103,24 @@ export const serviceCatalog = [
 
 export async function seedServiceCatalog(db) {
   const services = db.collection("services");
-  if (await services.estimatedDocumentCount()) return;
-
   await Promise.all(
-    serviceCatalog.map((service) =>
-      services.updateOne(
+    serviceCatalog.map((service) => {
+      const { location, details, ...insertData } = service;
+      return services.updateOne(
         { id: service.id },
         {
+          $set: {
+            location,
+            ...(details ? { details } : {}),
+          },
           $setOnInsert: {
-            ...service,
+            ...insertData,
             isActive: true,
             createdAt: new Date(),
           },
         },
         { upsert: true },
-      ),
-    ),
+      );
+    }),
   );
 }
