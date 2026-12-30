@@ -57,9 +57,14 @@ const auth = betterAuth({
   user: {
     additionalFields: {
       role: {
-        type: ["customer", "vendor"],
+        type: ["customer", "vendor", "admin"],
         required: true,
         input: true,
+      },
+      isBlocked: {
+        type: "boolean",
+        required: false,
+        input: false,
       },
       phoneNumber: {
         type: "string",
@@ -75,6 +80,19 @@ const auth = betterAuth({
   },
   databaseHooks: {
     user: {
+      create: {
+        before: async (createdUser) => {
+          if (
+            createdUser.role === "admin" &&
+            String(createdUser.email).toLowerCase() !==
+              String(process.env.ADMIN_EMAIL ?? "").trim().toLowerCase()
+          ) {
+            throw new APIError("FORBIDDEN", {
+              message: "Administrator accounts cannot be registered publicly.",
+            });
+          }
+        },
+      },
       update: {
         before: async (updatedUser) => {
           if (Object.hasOwn(updatedUser, "role")) {
@@ -88,6 +106,42 @@ const auth = betterAuth({
   },
 });
 
+async function provisionInitialAdmin() {
+  const email = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+  const password = process.env.ADMIN_PASSWORD;
+  if (!email || !password) return;
+
+  const existing = await db.collection("user").findOne({
+    email: { $regex: `^${email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" },
+  });
+  if (existing) {
+    if (existing.role !== "admin") {
+      await db.collection("user").updateOne(
+        { _id: existing._id },
+        { $set: { role: "admin", isBlocked: false } },
+      );
+    }
+    return;
+  }
+
+  await auth.api.signUpEmail({
+    body: {
+      name: "WedPlan Administrator",
+      email,
+      password,
+      role: "admin",
+      isBlocked: false,
+    },
+  });
+  await db.collection("user").updateOne(
+    { email: { $regex: `^${email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" } },
+    { $set: { role: "admin", isBlocked: false } },
+  );
+  console.log("Initial administrator account provisioned.");
+}
+
+await provisionInitialAdmin();
+
 app.use(cors({ origin: frontendUrl, credentials: true }));
 app.all("/api/auth/*splat", toNodeHandler(auth));
 app.use(express.json());
@@ -99,6 +153,10 @@ async function getCustomer(req, res) {
 
   if (!session) {
     res.status(401).json({ error: "Please sign in to continue." });
+    return null;
+  }
+  if (session.user.isBlocked) {
+    res.status(403).json({ error: "This account has been blocked." });
     return null;
   }
 
@@ -119,9 +177,34 @@ async function getVendor(req, res) {
     res.status(401).json({ error: "Please sign in to continue." });
     return null;
   }
+  if (session.user.isBlocked) {
+    res.status(403).json({ error: "This account has been blocked." });
+    return null;
+  }
 
   if (session.user.role !== "vendor") {
     res.status(403).json({ error: "A vendor account is required." });
+    return null;
+  }
+
+  return session.user;
+}
+
+async function getAdmin(req, res) {
+  const session = await auth.api.getSession({
+    headers: fromNodeHeaders(req.headers),
+  });
+
+  if (!session) {
+    res.status(401).json({ error: "Please sign in to continue." });
+    return null;
+  }
+  if (session.user.isBlocked) {
+    res.status(403).json({ error: "This account has been blocked." });
+    return null;
+  }
+  if (session.user.role !== "admin") {
+    res.status(403).json({ error: "An administrator account is required." });
     return null;
   }
 
@@ -219,10 +302,11 @@ async function getVendorProfile(vendor) {
 }
 
 async function getVendorSubscription(vendor) {
-  const [profile, usedSlots] = await Promise.all([
+  const [profile, vendorServices] = await Promise.all([
     db.collection("vendorProfiles").findOne({ vendorId: vendor.id }),
-    db.collection("services").countDocuments({ vendorId: vendor.id }),
+    db.collection("services").find({ vendorId: vendor.id }).toArray(),
   ]);
+  const usedSlots = vendorServices.filter(isPublicService).length;
   const plan = profile?.plan === "premium" ? "premium" : "free";
   const limit = plan === "premium" ? premiumServiceLimit : freeServiceLimit;
 
@@ -435,6 +519,18 @@ app.post("/api/customer/bookings", async (req, res) => {
   const service = await db.collection("services").findOne(serviceQuery(serviceId));
   if (!service) {
     res.status(404).json({ error: "Service not found." });
+    return;
+  }
+
+  const acceptedForDate = await db.collection("bookings").findOne({
+    serviceId: service.id ?? service._id.toString(),
+    eventDate,
+    status: "accepted",
+  });
+  if (acceptedForDate) {
+    res.status(409).json({
+      error: "This service is already booked for the selected date.",
+    });
     return;
   }
 
@@ -863,7 +959,10 @@ app.post("/api/vendor/services", async (req, res) => {
   }
 
   const services = db.collection("services");
-  const usedSlots = await services.countDocuments({ vendorId: vendor.id });
+  const vendorServices = await services
+    .find({ vendorId: vendor.id })
+    .toArray();
+  const usedSlots = vendorServices.filter(isPublicService).length;
   if (!canCreateVendorService(usedSlots, profile.plan)) {
     res.status(409).json({
       error: `Your ${profile.plan} plan allows ${profile.plan === "premium" ? premiumServiceLimit : freeServiceLimit} services. Manage your plan to add another.`,
@@ -1038,6 +1137,22 @@ app.patch("/api/vendor/bookings/:bookingId/status", async (req, res) => {
     return;
   }
 
+  if (status === "accepted") {
+    const alreadyAccepted = await bookings.findOne({
+      vendorId: vendor.id,
+      serviceId: booking.serviceId,
+      eventDate: booking.eventDate,
+      status: "accepted",
+      _id: { $ne: id },
+    });
+    if (alreadyAccepted) {
+      res.status(409).json({
+        error: "This service is already accepted for the selected event date.",
+      });
+      return;
+    }
+  }
+
   const updatedAt = new Date();
   const result = await bookings.updateOne(
     { _id: id, vendorId: vendor.id, status: "pending" },
@@ -1085,6 +1200,254 @@ app.get("/api/vendor/dashboard", async (req, res) => {
     recentServices: services.slice(0, 5).map(serializeVendorService),
     recentBookings: bookings.slice(0, 5).map(serializeBooking),
   });
+});
+
+app.get("/api/admin/dashboard", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+
+  const [users, services, transactions, vendorProfiles] = await Promise.all([
+    db.collection("user").find({}).toArray(),
+    db.collection("services").find({}).toArray(),
+    db.collection("transactions").find({}).toArray(),
+    db.collection("vendorProfiles").find({}).toArray(),
+  ]);
+  const customers = users.filter((user) => user.role === "customer");
+  const vendors = users.filter((user) => user.role === "vendor");
+  const pendingServices = services.filter(
+    (service) => (service.approvalStatus ?? "approved") === "pending",
+  );
+  const categoryCounts = {};
+  for (const service of services) {
+    categoryCounts[service.category] = (categoryCounts[service.category] ?? 0) + 1;
+  }
+
+  const successful = transactions.filter((item) => item.status === "successful");
+  const pending = transactions.filter((item) => item.status === "pending");
+  const revenue = successful.reduce(
+    (total, item) => total + Number(item.amountBdt ?? item.amount ?? 0),
+    0,
+  );
+
+  res.json({
+    statistics: {
+      totalUsers: users.length,
+      totalVendors: vendors.length,
+      totalCustomers: customers.length,
+      totalServices: services.length,
+      pendingServices: pendingServices.length,
+      totalTransactions: transactions.length,
+    },
+    analytics: {
+      servicesByCategory: categoryCounts,
+      userDistribution: {
+        customers: customers.length,
+        vendors: vendors.length,
+      },
+      transactions: {
+        volume: transactions.reduce(
+          (total, item) => total + Number(item.amountBdt ?? item.amount ?? 0),
+          0,
+        ),
+        successful: successful.length,
+        pending: pending.length,
+        revenue,
+      },
+    },
+    pendingServiceApprovals: pendingServices
+      .sort((a, b) => new Date(b.createdAt ?? 0) - new Date(a.createdAt ?? 0))
+      .slice(0, 8)
+      .map(serializeVendorService),
+  });
+});
+
+app.get("/api/admin/users", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  const users = await db.collection("user").find({}).sort({ createdAt: -1 }).toArray();
+  res.json(users.map((user) => ({
+    id: user._id.toString(),
+    name: user.name ?? "",
+    email: user.email ?? "",
+    image: user.image ?? null,
+    role: user.role ?? "customer",
+    isBlocked: user.isBlocked === true,
+    createdAt: user.createdAt ?? null,
+  })));
+});
+
+app.patch("/api/admin/users/:userId/status", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  if (!ObjectId.isValid(req.params.userId)) {
+    res.status(404).json({ error: "User not found." });
+    return;
+  }
+  if (req.params.userId === admin.id) {
+    res.status(409).json({ error: "You cannot change your own account status." });
+    return;
+  }
+  if (req.body?.isBlocked !== true && req.body?.isBlocked !== false) {
+    res.status(400).json({ error: "A valid account status is required." });
+    return;
+  }
+  const result = await db.collection("user").updateOne(
+    { _id: new ObjectId(req.params.userId) },
+    { $set: { isBlocked: req.body.isBlocked, updatedAt: new Date() } },
+  );
+  if (!result.matchedCount) {
+    res.status(404).json({ error: "User not found." });
+    return;
+  }
+  res.json({ id: req.params.userId, isBlocked: req.body.isBlocked });
+});
+
+app.get("/api/admin/services", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  const services = await db.collection("services").find({}).sort({ createdAt: -1 }).toArray();
+  res.json(services.map(serializeVendorService));
+});
+
+app.patch("/api/admin/services/:serviceId/status", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  const id = req.params.serviceId;
+  const approvalStatus = req.body?.approvalStatus;
+  if (!["approved", "rejected"].includes(approvalStatus)) {
+    res.status(400).json({ error: "Choose approved or rejected." });
+    return;
+  }
+  const existing = await db.collection("services").findOne(serviceIdQuery(id));
+  if (!existing) {
+    res.status(404).json({ error: "Service not found." });
+    return;
+  }
+  const availability =
+    approvalStatus === "approved"
+      ? existing.availability ?? "active"
+      : "paused";
+  await db.collection("services").updateOne(
+    { _id: existing._id },
+    {
+      $set: {
+        approvalStatus,
+        availability,
+        isActive: approvalStatus === "approved" && availability === "active",
+        rejectionReason:
+          approvalStatus === "rejected"
+            ? typeof req.body?.rejectionReason === "string"
+              ? req.body.rejectionReason.trim()
+              : ""
+            : null,
+        reviewedBy: admin.id,
+        reviewedAt: new Date(),
+        updatedAt: new Date(),
+      },
+    },
+  );
+  const updated = await db.collection("services").findOne({ _id: existing._id });
+  res.json(serializeVendorService(updated));
+});
+
+app.delete("/api/admin/services/:serviceId", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  const existing = await db.collection("services").findOne(serviceIdQuery(req.params.serviceId));
+  if (!existing) {
+    res.status(404).json({ error: "Service not found." });
+    return;
+  }
+  await db.collection("services").deleteOne({ _id: existing._id });
+  res.status(204).end();
+});
+
+app.get("/api/admin/transactions", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  const transactions = await db
+    .collection("transactions")
+    .find({})
+    .sort({ createdAt: -1 })
+    .toArray();
+  res.json(transactions.map((item) => ({
+    id: item._id?.toString() ?? item.id ?? "",
+    vendorId: item.vendorId ?? null,
+    vendorName: item.vendorName ?? "",
+    plan: item.plan ?? "free",
+    amountBdt: Number(item.amountBdt ?? item.amount ?? 0),
+    status: item.status ?? "pending",
+    createdAt: item.createdAt ?? null,
+  })));
+});
+
+app.get("/api/admin/profile", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  res.json({
+    id: admin.id,
+    name: admin.name,
+    email: admin.email,
+    image: admin.image ?? null,
+    phoneNumber: admin.phoneNumber ?? "",
+  });
+});
+
+app.put("/api/admin/profile", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  const name =
+    typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const phoneNumber =
+    typeof req.body?.phoneNumber === "string"
+      ? req.body.phoneNumber.trim()
+      : "";
+  if (!name) {
+    res.status(400).json({ error: "Enter a full name." });
+    return;
+  }
+  await db.collection("user").updateOne(
+    { _id: new ObjectId(admin.id) },
+    { $set: { name, phoneNumber, updatedAt: new Date() } },
+  );
+  res.json({
+    id: admin.id,
+    name,
+    email: admin.email,
+    image: admin.image ?? null,
+    phoneNumber,
+  });
+});
+
+app.patch("/api/admin/services/:serviceId/availability", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  const availability = req.body?.availability;
+  if (!["active", "paused", "hidden"].includes(availability)) {
+    res.status(400).json({ error: "Choose active, paused, or hidden." });
+    return;
+  }
+  const existing = await db.collection("services").findOne(serviceIdQuery(req.params.serviceId));
+  if (!existing) {
+    res.status(404).json({ error: "Service not found." });
+    return;
+  }
+  if ((existing.approvalStatus ?? "approved") !== "approved") {
+    res.status(409).json({ error: "Only approved services can be published." });
+    return;
+  }
+  await db.collection("services").updateOne(
+    { _id: existing._id },
+    {
+      $set: {
+        availability,
+        isActive: availability === "active",
+        updatedAt: new Date(),
+      },
+    },
+  );
+  const updated = await db.collection("services").findOne({ _id: existing._id });
+  res.json(serializeVendorService(updated));
 });
 
 app.get("/", (req, res) => {
