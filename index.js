@@ -1206,11 +1206,10 @@ app.get("/api/admin/dashboard", async (req, res) => {
   const admin = await getAdmin(req, res);
   if (!admin) return;
 
-  const [users, services, transactions, vendorProfiles] = await Promise.all([
+  const [users, services, transactions] = await Promise.all([
     db.collection("user").find({}).toArray(),
     db.collection("services").find({}).toArray(),
     db.collection("transactions").find({}).toArray(),
-    db.collection("vendorProfiles").find({}).toArray(),
   ]);
   const customers = users.filter((user) => user.role === "customer");
   const vendors = users.filter((user) => user.role === "vendor");
@@ -1219,14 +1218,75 @@ app.get("/api/admin/dashboard", async (req, res) => {
   );
   const categoryCounts = {};
   for (const service of services) {
-    categoryCounts[service.category] = (categoryCounts[service.category] ?? 0) + 1;
+    const categoryAliases = {
+      Photography: "Photography & Videography",
+      "Photography & Videography": "Photography & Videography",
+      Venues: "Wedding Venues",
+      "Wedding Venues": "Wedding Venues",
+      Decoration: "Decoration & Florist",
+      "Decoration & Florist": "Decoration & Florist",
+      Catering: "Catering Services",
+      "Catering Services": "Catering Services",
+      Makeup: "Makeup & Styling",
+      "Makeup & Styling": "Makeup & Styling",
+      "Wedding Fashion": "Wedding Fashion",
+    };
+    const category =
+      categoryAliases[service.category] ?? service.category ?? "Uncategorized";
+    categoryCounts[category] = (categoryCounts[category] ?? 0) + 1;
   }
 
   const successful = transactions.filter((item) => item.status === "successful");
   const pending = transactions.filter((item) => item.status === "pending");
+  const failed = transactions.filter((item) => item.status === "failed");
   const revenue = successful.reduce(
     (total, item) => total + Number(item.amountBdt ?? item.amount ?? 0),
     0,
+  );
+
+  const recentActivity = [];
+  for (const user of users) {
+    if (user.role !== "customer" && user.role !== "vendor") continue;
+    if (!user.createdAt) continue;
+    recentActivity.push({
+      id: `user-${user._id.toString()}`,
+      type: "user",
+      title:
+        user.role === "vendor"
+          ? "New vendor registration"
+          : "New customer registration",
+      description:
+        user.role === "vendor"
+          ? "A wedding professional joined the marketplace."
+          : "A new customer joined WedPlan.",
+      createdAt: user.createdAt,
+    });
+  }
+  for (const service of services) {
+    if (!service.createdAt) continue;
+    recentActivity.push({
+      id: `service-${service._id.toString()}`,
+      type: "service",
+      title: "New service submission",
+      description: `${service.name ?? "A service"} was submitted for review.`,
+      createdAt: service.createdAt,
+    });
+  }
+  for (const transaction of transactions) {
+    if (!transaction.createdAt) continue;
+    recentActivity.push({
+      id: `transaction-${transaction._id?.toString() ?? transaction.id ?? ""}`,
+      type: "transaction",
+      title:
+        transaction.status === "successful"
+          ? "Subscription payment"
+          : "Subscription transaction",
+      description: `${Number(transaction.amountBdt ?? transaction.amount ?? 0).toLocaleString("en-BD")} BDT payment recorded.`,
+      createdAt: transaction.createdAt,
+    });
+  }
+  recentActivity.sort(
+    (a, b) => new Date(b.createdAt ?? 0) - new Date(a.createdAt ?? 0),
   );
 
   res.json({
@@ -1251,6 +1311,7 @@ app.get("/api/admin/dashboard", async (req, res) => {
         ),
         successful: successful.length,
         pending: pending.length,
+        failed: failed.length,
         revenue,
       },
     },
@@ -1258,14 +1319,29 @@ app.get("/api/admin/dashboard", async (req, res) => {
       .sort((a, b) => new Date(b.createdAt ?? 0) - new Date(a.createdAt ?? 0))
       .slice(0, 8)
       .map(serializeVendorService),
+    recentActivity: recentActivity
+      .slice(0, 8)
+      .map((activity) => ({
+        ...activity,
+        createdAt:
+          activity.createdAt instanceof Date
+            ? activity.createdAt.toISOString()
+            : activity.createdAt ?? null,
+      })),
   });
 });
 
 app.get("/api/admin/users", async (req, res) => {
   const admin = await getAdmin(req, res);
   if (!admin) return;
-  const users = await db.collection("user").find({}).sort({ createdAt: -1 }).toArray();
-  res.json(users.map((user) => ({
+  const search = String(req.query.search ?? "").trim();
+  const role = String(req.query.role ?? "all").trim().toLowerCase();
+  const status = String(req.query.status ?? "all").trim().toLowerCase();
+  const page = Math.max(1, Number.parseInt(String(req.query.page ?? "1"), 10) || 1);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(String(req.query.limit ?? "10"), 10) || 10));
+
+  const allUsers = await db.collection("user").find({}).sort({ createdAt: -1 }).toArray();
+  const safeUsers = allUsers.map((user) => ({
     id: user._id.toString(),
     name: user.name ?? "",
     email: user.email ?? "",
@@ -1273,7 +1349,90 @@ app.get("/api/admin/users", async (req, res) => {
     role: user.role ?? "customer",
     isBlocked: user.isBlocked === true,
     createdAt: user.createdAt ?? null,
-  })));
+  }));
+
+  const filtered = safeUsers.filter((user) => {
+    const matchesSearch =
+      !search ||
+      user.name.toLowerCase().includes(search.toLowerCase()) ||
+      user.email.toLowerCase().includes(search.toLowerCase());
+    const matchesRole =
+      role === "all" || !["customer", "vendor", "admin"].includes(role)
+        ? true
+        : user.role === role;
+    const matchesStatus =
+      status === "active"
+        ? !user.isBlocked
+        : status === "blocked"
+          ? user.isBlocked
+          : true;
+    return matchesSearch && matchesRole && matchesStatus;
+  });
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / limit));
+  const currentPage = Math.min(page, totalPages);
+  const users = filtered.slice((currentPage - 1) * limit, currentPage * limit);
+
+  res.json({
+    users,
+    pagination: {
+      page: currentPage,
+      limit,
+      total: filtered.length,
+      totalPages,
+    },
+    statistics: {
+      totalUsers: allUsers.length,
+      totalVendors: allUsers.filter((user) => user.role === "vendor").length,
+      totalCustomers: allUsers.filter((user) => user.role === "customer").length,
+      blockedUsers: allUsers.filter((user) => user.isBlocked === true).length,
+    },
+  });
+});
+
+app.get("/api/admin/users/:userId", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  if (!ObjectId.isValid(req.params.userId)) {
+    res.status(404).json({ error: "User not found." });
+    return;
+  }
+
+  const user = await db.collection("user").findOne({ _id: new ObjectId(req.params.userId) });
+  if (!user) {
+    res.status(404).json({ error: "User not found." });
+    return;
+  }
+
+  const role = user.role ?? "customer";
+  let vendorProfile = null;
+  if (role === "vendor") {
+    const profile = await db.collection("vendorProfiles").findOne({
+      vendorId: req.params.userId,
+    });
+    if (profile) {
+      vendorProfile = {
+        ownerName: profile.ownerName ?? user.name ?? "",
+        businessName: profile.businessName ?? "",
+        category: profile.category ?? "",
+        location: profile.location ?? "",
+        phoneNumber: profile.phoneNumber ?? user.phoneNumber ?? "",
+        plan: profile.plan === "premium" ? "premium" : "free",
+      };
+    }
+  }
+
+  res.json({
+    id: user._id.toString(),
+    name: user.name ?? "",
+    email: user.email ?? "",
+    phoneNumber: user.phoneNumber ?? vendorProfile?.phoneNumber ?? "",
+    image: user.image ?? null,
+    role,
+    isBlocked: user.isBlocked === true,
+    createdAt: user.createdAt ?? null,
+    vendorProfile,
+  });
 });
 
 app.patch("/api/admin/users/:userId/status", async (req, res) => {
@@ -1285,6 +1444,17 @@ app.patch("/api/admin/users/:userId/status", async (req, res) => {
   }
   if (req.params.userId === admin.id) {
     res.status(409).json({ error: "You cannot change your own account status." });
+    return;
+  }
+  const target = await db.collection("user").findOne({
+    _id: new ObjectId(req.params.userId),
+  });
+  if (!target) {
+    res.status(404).json({ error: "User not found." });
+    return;
+  }
+  if (target.role === "admin") {
+    res.status(409).json({ error: "Administrator accounts cannot be blocked or unblocked." });
     return;
   }
   if (req.body?.isBlocked !== true && req.body?.isBlocked !== false) {
@@ -1305,8 +1475,92 @@ app.patch("/api/admin/users/:userId/status", async (req, res) => {
 app.get("/api/admin/services", async (req, res) => {
   const admin = await getAdmin(req, res);
   if (!admin) return;
-  const services = await db.collection("services").find({}).sort({ createdAt: -1 }).toArray();
-  res.json(services.map(serializeVendorService));
+  const search = String(req.query.search ?? "").trim();
+  const category = String(req.query.category ?? "all").trim();
+  const approvalStatus = String(req.query.approvalStatus ?? "all").trim().toLowerCase();
+  const availability = String(req.query.availability ?? "all").trim().toLowerCase();
+  const page = Math.max(1, Number.parseInt(String(req.query.page ?? "1"), 10) || 1);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(String(req.query.limit ?? "10"), 10) || 10));
+
+  const allServices = await db.collection("services").find({}).sort({ createdAt: -1 }).toArray();
+  const safeServices = allServices.map(serializeVendorService);
+  const categoryAliases = {
+    Photography: "Photography & Videography",
+    Venues: "Wedding Venues",
+    Decoration: "Decoration & Florist",
+    Catering: "Catering Services",
+    Makeup: "Makeup & Styling",
+  };
+  const normalizedCategory = (value) => categoryAliases[value] ?? value ?? "";
+
+  const filtered = safeServices.filter((service) => {
+    const matchesSearch =
+      !search ||
+      service.name.toLowerCase().includes(search.toLowerCase()) ||
+      service.vendor.toLowerCase().includes(search.toLowerCase());
+    const matchesCategory =
+      category === "all" ||
+      normalizedCategory(service.category) === category;
+    const matchesApproval =
+      approvalStatus === "all" ||
+      service.approvalStatus === approvalStatus;
+    const matchesAvailability =
+      availability === "all" ||
+      service.availability === availability;
+    return matchesSearch && matchesCategory && matchesApproval && matchesAvailability;
+  });
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / limit));
+  const currentPage = Math.min(page, totalPages);
+
+  res.json({
+    services: filtered.slice((currentPage - 1) * limit, currentPage * limit),
+    pagination: {
+      page: currentPage,
+      limit,
+      total: filtered.length,
+      totalPages,
+    },
+    statistics: {
+      totalServices: allServices.length,
+      pendingApproval: allServices.filter(
+        (service) => (service.approvalStatus ?? "approved") === "pending",
+      ).length,
+      approvedServices: allServices.filter(
+        (service) => (service.approvalStatus ?? "approved") === "approved",
+      ).length,
+      rejectedServices: allServices.filter(
+        (service) => service.approvalStatus === "rejected",
+      ).length,
+    },
+  });
+});
+
+app.get("/api/admin/services/:serviceId", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+  const service = await db.collection("services").findOne(
+    serviceIdQuery(req.params.serviceId),
+  );
+  if (!service) {
+    res.status(404).json({ error: "Service not found." });
+    return;
+  }
+
+  let vendorEmail = "";
+  if (service.vendorId) {
+    const vendor = await db.collection("user").findOne({
+      _id: ObjectId.isValid(service.vendorId)
+        ? new ObjectId(service.vendorId)
+        : service.vendorId,
+    });
+    vendorEmail = vendor?.email ?? "";
+  }
+  res.json({
+    ...serializeVendorService(service),
+    vendorEmail,
+    rejectionReason: service.rejectionReason ?? "",
+  });
 });
 
 app.patch("/api/admin/services/:serviceId/status", async (req, res) => {
@@ -1321,6 +1575,23 @@ app.patch("/api/admin/services/:serviceId/status", async (req, res) => {
   const existing = await db.collection("services").findOne(serviceIdQuery(id));
   if (!existing) {
     res.status(404).json({ error: "Service not found." });
+    return;
+  }
+  if ((existing.approvalStatus ?? "approved") !== "pending") {
+    res.status(409).json({
+      error: "Only pending services can be approved or rejected.",
+    });
+    return;
+  }
+  if (
+    approvalStatus === "rejected" &&
+    (typeof req.body?.rejectionReason !== "string" ||
+      !req.body.rejectionReason.trim() ||
+      req.body.rejectionReason.trim().length > 1000)
+  ) {
+    res.status(400).json({
+      error: "Enter a rejection reason of 1 to 1000 characters.",
+    });
     return;
   }
   const availability =
@@ -1365,31 +1636,309 @@ app.delete("/api/admin/services/:serviceId", async (req, res) => {
 app.get("/api/admin/transactions", async (req, res) => {
   const admin = await getAdmin(req, res);
   if (!admin) return;
-  const transactions = await db
+  const search = String(req.query.search ?? "").trim().toLowerCase();
+  const status = String(req.query.status ?? "all").trim().toLowerCase();
+  const plan = String(req.query.plan ?? "all").trim().toLowerCase();
+  const dateFilter = String(req.query.date ?? "all").trim();
+  const startDate = String(req.query.startDate ?? "").trim();
+  const endDate = String(req.query.endDate ?? "").trim();
+  const page = Math.max(1, Number.parseInt(String(req.query.page ?? "1"), 10) || 1);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(String(req.query.limit ?? "10"), 10) || 10));
+
+  const [transactions, users, vendorProfiles] = await Promise.all([
+    db
     .collection("transactions")
     .find({})
     .sort({ createdAt: -1 })
-    .toArray();
-  res.json(transactions.map((item) => ({
-    id: item._id?.toString() ?? item.id ?? "",
-    vendorId: item.vendorId ?? null,
-    vendorName: item.vendorName ?? "",
-    plan: item.plan ?? "free",
-    amountBdt: Number(item.amountBdt ?? item.amount ?? 0),
-    status: item.status ?? "pending",
-    createdAt: item.createdAt ?? null,
-  })));
+    .toArray(),
+    db.collection("user").find({ role: "vendor" }).toArray(),
+    db.collection("vendorProfiles").find({}).toArray(),
+  ]);
+
+  const usersById = new Map(users.map((user) => [user._id.toString(), user]));
+  const profilesByVendorId = new Map(
+    vendorProfiles.map((profile) => [profile.vendorId, profile]),
+  );
+
+  const normalized = transactions.map((item) => {
+    const id = item._id?.toString() ?? item.id ?? "";
+    const vendorId = item.vendorId ?? null;
+    const user = vendorId ? usersById.get(vendorId) : null;
+    const profile = vendorId ? profilesByVendorId.get(vendorId) : null;
+    return {
+      id,
+      vendorId,
+      vendorName:
+        item.vendorName ??
+        profile?.businessName ??
+        user?.name ??
+        "Unknown vendor",
+      vendorEmail: item.vendorEmail ?? user?.email ?? "",
+      profileImage:
+        profile?.profileImageAssetId ? assetUrl(profile.profileImageAssetId) : null,
+      plan: item.plan ?? "free",
+      amountBdt: Number(item.amountBdt ?? item.amount ?? 0),
+      status: ["successful", "pending", "failed"].includes(item.status)
+        ? item.status
+        : "pending",
+      paymentMethod: item.paymentMethod ?? item.method ?? "Not recorded",
+      gatewayReference: item.gatewayReference ?? item.reference ?? item.transactionRef ?? "",
+      completedAt: item.completedAt ?? item.paidAt ?? null,
+      createdAt: item.createdAt ?? null,
+    };
+  });
+
+  const now = new Date();
+  const startOfToday = new Date(now);
+  startOfToday.setHours(0, 0, 0, 0);
+
+  const filtered = normalized.filter((item) => {
+    const matchesSearch =
+      !search ||
+      item.id.toLowerCase().includes(search) ||
+      item.vendorName.toLowerCase().includes(search) ||
+      item.vendorEmail.toLowerCase().includes(search);
+    const matchesStatus =
+      status === "all" || ["successful", "pending", "failed"].includes(status)
+        ? status === "all" || item.status === status
+        : true;
+    const matchesPlan =
+      plan === "all" || ["free", "premium"].includes(plan)
+        ? plan === "all" || item.plan === plan
+        : true;
+
+    let matchesDate = true;
+    const created = item.createdAt ? new Date(item.createdAt) : null;
+    if (created && !Number.isNaN(created.getTime())) {
+      if (dateFilter === "today") {
+        matchesDate = created >= startOfToday;
+      } else if (dateFilter === "7days") {
+        matchesDate = created >= new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+      } else if (dateFilter === "30days") {
+        matchesDate = created >= new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+      } else if (dateFilter === "custom" && (startDate || endDate)) {
+        const rangeStart = startDate ? new Date(`${startDate}T00:00:00.000Z`) : null;
+        const rangeEnd = endDate ? new Date(`${endDate}T23:59:59.999Z`) : null;
+        matchesDate =
+          (!rangeStart || created >= rangeStart) &&
+          (!rangeEnd || created <= rangeEnd);
+      }
+    } else if (["today", "7days", "30days", "custom"].includes(dateFilter)) {
+      matchesDate = false;
+    }
+
+    return matchesSearch && matchesStatus && matchesPlan && matchesDate;
+  });
+
+  const successful = normalized.filter((item) => item.status === "successful");
+  const pending = normalized.filter((item) => item.status === "pending");
+  const failed = normalized.filter((item) => item.status === "failed");
+  const revenue = successful.reduce((total, item) => total + item.amountBdt, 0);
+
+  const revenueBuckets = (days) => {
+    const buckets = [];
+    const bucketCount = days <= 31 ? days : 6;
+    for (let index = bucketCount - 1; index >= 0; index -= 1) {
+      if (days <= 31) {
+        const date = new Date(now);
+        date.setHours(0, 0, 0, 0);
+        date.setDate(date.getDate() - index);
+        const label = date.toLocaleDateString("en-BD", {
+          day: "numeric",
+          month: "short",
+        });
+        const start = date.getTime();
+        const end = start + 24 * 60 * 60 * 1000;
+        const value = successful.reduce((total, item) => {
+          const created = item.createdAt ? new Date(item.completedAt ?? item.createdAt).getTime() : 0;
+          return created >= start && created < end ? total + item.amountBdt : total;
+        }, 0);
+        buckets.push({ label, revenue: value });
+      } else {
+        const date = new Date(now.getFullYear(), now.getMonth() - index, 1);
+        const next = new Date(date.getFullYear(), date.getMonth() + 1, 1);
+        const label = date.toLocaleDateString("en-BD", {
+          month: "short",
+          year: "2-digit",
+        });
+        const value = successful.reduce((total, item) => {
+          const created = item.createdAt ? new Date(item.completedAt ?? item.createdAt).getTime() : 0;
+          return created >= date.getTime() && created < next.getTime()
+            ? total + item.amountBdt
+            : total;
+        }, 0);
+        buckets.push({ label, revenue: value });
+      }
+    }
+    return buckets;
+  };
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / limit));
+  const currentPage = Math.min(page, totalPages);
+
+  res.json({
+    transactions: filtered.slice((currentPage - 1) * limit, currentPage * limit),
+    pagination: {
+      page: currentPage,
+      limit,
+      total: filtered.length,
+      totalPages,
+    },
+    statistics: {
+      totalTransactions: normalized.length,
+      successfulPayments: successful.length,
+      pendingPayments: pending.length,
+      totalRevenue: revenue,
+    },
+    analytics: {
+      statusDistribution: [
+        { name: "Successful", value: successful.length },
+        { name: "Pending", value: pending.length },
+        { name: "Failed", value: failed.length },
+      ],
+      revenue: {
+        last7Days: revenueBuckets(7),
+        last30Days: revenueBuckets(30),
+        last6Months: revenueBuckets(180),
+      },
+    },
+  });
+});
+
+app.get("/api/admin/transactions/:transactionId", async (req, res) => {
+  const admin = await getAdmin(req, res);
+  if (!admin) return;
+
+  let transaction = null;
+  if (ObjectId.isValid(req.params.transactionId)) {
+    transaction = await db.collection("transactions").findOne({
+      _id: new ObjectId(req.params.transactionId),
+    });
+  }
+  if (!transaction) {
+    transaction = await db.collection("transactions").findOne({
+      id: req.params.transactionId,
+    });
+  }
+  if (!transaction) {
+    res.status(404).json({ error: "Transaction not found." });
+    return;
+  }
+
+  const vendorId = transaction.vendorId ?? null;
+  let vendor = null;
+  let profile = null;
+  if (vendorId) {
+    if (ObjectId.isValid(vendorId)) {
+      vendor = await db.collection("user").findOne({
+        _id: new ObjectId(vendorId),
+      });
+    }
+    profile = await db.collection("vendorProfiles").findOne({ vendorId });
+  }
+
+  res.json({
+    id: transaction._id?.toString() ?? transaction.id ?? "",
+    vendorId,
+    vendorName:
+      transaction.vendorName ??
+      profile?.businessName ??
+      vendor?.name ??
+      "Unknown vendor",
+    vendorEmail: transaction.vendorEmail ?? vendor?.email ?? "",
+    profileImage:
+      profile?.profileImageAssetId ? assetUrl(profile.profileImageAssetId) : null,
+    plan: transaction.plan ?? "free",
+    amountBdt: Number(transaction.amountBdt ?? transaction.amount ?? 0),
+    status: ["successful", "pending", "failed"].includes(transaction.status)
+      ? transaction.status
+      : "pending",
+    paymentMethod: transaction.paymentMethod ?? transaction.method ?? "Not recorded",
+    gatewayReference:
+      transaction.gatewayReference ??
+      transaction.reference ??
+      transaction.transactionRef ??
+      "",
+    createdAt: transaction.createdAt ?? null,
+    completedAt: transaction.completedAt ?? transaction.paidAt ?? null,
+  });
+});
+
+app.post(
+  "/api/admin/profile/image",
+  express.raw({ type: ["image/jpeg", "image/png", "image/webp"], limit: "5mb" }),
+  async (req, res) => {
+    const admin = await getAdmin(req, res);
+    if (!admin) return;
+    const contentType = req.headers["content-type"];
+    if (
+      !["image/jpeg", "image/png", "image/webp"].includes(contentType) ||
+      !Buffer.isBuffer(req.body) ||
+      req.body.length === 0 ||
+      !hasValidImageSignature(req.body, contentType)
+    ) {
+      res.status(415).json({ error: "Upload a JPG, PNG, or WebP image." });
+      return;
+    }
+
+    const result = await db.collection("adminAssets").insertOne({
+      adminId: admin.id,
+      contentType,
+      data: req.body,
+      createdAt: new Date(),
+    });
+    const assetId = result.insertedId.toString();
+    const url = `${BETTER_AUTH_URL}/api/admin/profile/image/${assetId}`;
+    await db.collection("user").updateOne(
+      { _id: new ObjectId(admin.id) },
+      { $set: { image: url, updatedAt: new Date() } },
+    );
+    res.status(201).json({ assetId, url });
+  },
+);
+
+app.get("/api/admin/profile/image/:assetId", async (req, res) => {
+  const id = parseBookingId(req.params.assetId);
+  if (!id) {
+    res.status(404).json({ error: "Image not found." });
+    return;
+  }
+  const asset = await db.collection("adminAssets").findOne({ _id: id });
+  if (!asset) {
+    res.status(404).json({ error: "Image not found." });
+    return;
+  }
+  const binary = asset.data;
+  const data = Buffer.isBuffer(binary)
+    ? binary
+    : Buffer.from(
+        binary.buffer.subarray(
+          0,
+          typeof binary.position === "number"
+            ? binary.position
+            : binary.buffer.length,
+        ),
+      );
+  res
+    .type(asset.contentType)
+    .set("Cache-Control", "public, max-age=31560000, immutable")
+    .send(data);
 });
 
 app.get("/api/admin/profile", async (req, res) => {
   const admin = await getAdmin(req, res);
   if (!admin) return;
+  const storedAdmin = await db.collection("user").findOne({
+    _id: new ObjectId(admin.id),
+  });
   res.json({
     id: admin.id,
-    name: admin.name,
-    email: admin.email,
-    image: admin.image ?? null,
-    phoneNumber: admin.phoneNumber ?? "",
+    name: storedAdmin?.name ?? admin.name,
+    email: storedAdmin?.email ?? admin.email,
+    image: storedAdmin?.image ?? admin.image ?? null,
+    phoneNumber: storedAdmin?.phoneNumber ?? admin.phoneNumber ?? "",
+    role: "admin",
+    createdAt: storedAdmin?.createdAt ?? admin.createdAt ?? null,
   });
 });
 
@@ -1402,20 +1951,41 @@ app.put("/api/admin/profile", async (req, res) => {
     typeof req.body?.phoneNumber === "string"
       ? req.body.phoneNumber.trim()
       : "";
-  if (!name) {
-    res.status(400).json({ error: "Enter a full name." });
+  const image =
+    typeof req.body?.image === "string" ? req.body.image.trim() : undefined;
+  if (!name || name.length > 120) {
+    res.status(400).json({ error: "Enter a valid full name." });
     return;
   }
+  if (phoneNumber.length > 40) {
+    res.status(400).json({ error: "Enter a valid phone number." });
+    return;
+  }
+  if (
+    image !== undefined &&
+    image &&
+    (image.length > 2048 || !/^https?:\/\//i.test(image))
+  ) {
+    res.status(400).json({ error: "Enter a valid profile image URL." });
+    return;
+  }
+  const updates = { name, phoneNumber, updatedAt: new Date() };
+  if (image !== undefined) updates.image = image || null;
   await db.collection("user").updateOne(
     { _id: new ObjectId(admin.id) },
-    { $set: { name, phoneNumber, updatedAt: new Date() } },
+    { $set: updates },
   );
+  const updated = await db.collection("user").findOne({
+    _id: new ObjectId(admin.id),
+  });
   res.json({
     id: admin.id,
-    name,
-    email: admin.email,
-    image: admin.image ?? null,
-    phoneNumber,
+    name: updated?.name ?? name,
+    email: updated?.email ?? admin.email,
+    image: updated?.image ?? null,
+    phoneNumber: updated?.phoneNumber ?? phoneNumber,
+    role: "admin",
+    createdAt: updated?.createdAt ?? admin.createdAt ?? null,
   });
 });
 
