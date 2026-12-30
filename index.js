@@ -2,11 +2,22 @@ import express from "express";
 import cors from "cors";
 import { MongoClient, ObjectId } from "mongodb";
 import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
 import { fromNodeHeaders, toNodeHandler } from "better-auth/node";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import "dotenv/config";
 import { seedServiceCatalog } from "./service-catalog.js";
 import { canCustomerCancelBooking } from "./booking-policy.js";
+import {
+  canCreateVendorService,
+  canDowngradeVendorPlan,
+  canManageVendorService,
+  canVendorUpdateBooking,
+  freeServiceLimit,
+  isPublicService,
+  premiumServiceLimit,
+  vendorServiceCategories,
+} from "./vendor-policy.js";
 
 const app = express();
 
@@ -62,6 +73,19 @@ const auth = betterAuth({
       },
     },
   },
+  databaseHooks: {
+    user: {
+      update: {
+        before: async (updatedUser) => {
+          if (Object.hasOwn(updatedUser, "role")) {
+            throw new APIError("FORBIDDEN", {
+              message: "Account roles cannot be changed after registration.",
+            });
+          }
+        },
+      },
+    },
+  },
 });
 
 app.use(cors({ origin: frontendUrl, credentials: true }));
@@ -86,6 +110,24 @@ async function getCustomer(req, res) {
   return session.user;
 }
 
+async function getVendor(req, res) {
+  const session = await auth.api.getSession({
+    headers: fromNodeHeaders(req.headers),
+  });
+
+  if (!session) {
+    res.status(401).json({ error: "Please sign in to continue." });
+    return null;
+  }
+
+  if (session.user.role !== "vendor") {
+    res.status(403).json({ error: "A vendor account is required." });
+    return null;
+  }
+
+  return session.user;
+}
+
 function serializeBooking(booking) {
   const { _id, ...data } = booking;
   return { ...data, id: _id.toString() };
@@ -93,6 +135,17 @@ function serializeBooking(booking) {
 
 function parseBookingId(value) {
   return ObjectId.isValid(value) ? new ObjectId(value) : null;
+}
+
+function publicServiceFilter() {
+  return {
+    isActive: { $ne: false },
+    $or: [
+      { vendorId: { $exists: false } },
+      { vendorId: null },
+      { approvalStatus: "approved", availability: "active" },
+    ],
+  };
 }
 
 function serviceQuery(serviceId) {
@@ -103,8 +156,119 @@ function serviceQuery(serviceId) {
   return {
     $and: [
       { $or: identifiers },
-      { isActive: { $ne: false } },
+      publicServiceFilter(),
     ],
+  };
+}
+
+function serviceIdQuery(serviceId) {
+  return {
+    $or: [
+      { id: serviceId },
+      { _id: serviceId },
+      ...(ObjectId.isValid(serviceId)
+        ? [{ _id: new ObjectId(serviceId) }]
+        : []),
+    ],
+  };
+}
+
+function assetUrl(assetId) {
+  return new URL(
+    `/api/vendor/assets/${encodeURIComponent(assetId)}`,
+    BETTER_AUTH_URL,
+  ).toString();
+}
+
+function initialsFor(name) {
+  return name
+    .trim()
+    .split(/\s+/)
+    .map((part) => part[0])
+    .slice(0, 2)
+    .join("")
+    .toUpperCase();
+}
+
+async function getVendorProfile(vendor) {
+  const profile = await db
+    .collection("vendorProfiles")
+    .findOne({ vendorId: vendor.id });
+
+  return {
+    vendorId: vendor.id,
+    ownerName: profile?.ownerName ?? vendor.name,
+    email: vendor.email,
+    phoneNumber: profile?.phoneNumber ?? vendor.phoneNumber ?? "",
+    businessName: profile?.businessName ?? "",
+    category: profile?.category ?? "",
+    location: profile?.location ?? "",
+    description: profile?.description ?? "",
+    profileImageUrl: profile?.profileImageAssetId
+      ? assetUrl(profile.profileImageAssetId)
+      : null,
+    businessLogoUrl: profile?.businessLogoAssetId
+      ? assetUrl(profile.businessLogoAssetId)
+      : null,
+    profileImageAssetId: profile?.profileImageAssetId ?? null,
+    businessLogoAssetId: profile?.businessLogoAssetId ?? null,
+    plan: profile?.plan === "premium" ? "premium" : "free",
+    createdAt: profile?.createdAt ?? null,
+    updatedAt: profile?.updatedAt ?? null,
+  };
+}
+
+async function getVendorSubscription(vendor) {
+  const [profile, usedSlots] = await Promise.all([
+    db.collection("vendorProfiles").findOne({ vendorId: vendor.id }),
+    db.collection("services").countDocuments({ vendorId: vendor.id }),
+  ]);
+  const plan = profile?.plan === "premium" ? "premium" : "free";
+  const limit = plan === "premium" ? premiumServiceLimit : freeServiceLimit;
+
+  return {
+    currentPlan: plan,
+    planPriceBdt: plan === "free" ? 0 : null,
+    premiumPriceBdt: null,
+    serviceLimit: limit,
+    serviceSlotsUsed: usedSlots,
+    serviceSlotsRemaining: Math.max(0, limit - usedSlots),
+    planValidity: plan === "free" ? "No expiry" : "Not configured",
+    paymentAvailable: false,
+    plans: [
+      {
+        id: "free",
+        priceBdt: 0,
+        serviceLimit: freeServiceLimit,
+        validity: "No expiry",
+      },
+      {
+        id: "premium",
+        priceBdt: null,
+        serviceLimit: premiumServiceLimit,
+        validity: "Pricing and billing period not configured",
+      },
+    ],
+  };
+}
+
+function serializeVendorService(service) {
+  const priceBdt =
+    service.priceBdt ?? Number(String(service.price).replace(/[^\d.]/g, ""));
+  if (!Number.isFinite(priceBdt)) {
+    throw new Error("A vendor service has an invalid BDT price.");
+  }
+
+  return {
+    ...serializeService(service),
+    vendorId: service.vendorId,
+    description: service.description ?? "",
+    priceBdt,
+    approvalStatus: service.approvalStatus ?? "approved",
+    availability: service.availability ?? "active",
+    imageAssetIds: service.imageAssetIds ?? [],
+    createdAt: service.createdAt ?? null,
+    updatedAt: service.updatedAt ?? null,
   };
 }
 
@@ -137,10 +301,84 @@ function isValidEventDate(value) {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
+async function getOwnedAssets(vendorId, assetIds) {
+  if (
+    !Array.isArray(assetIds) ||
+    assetIds.length < 1 ||
+    assetIds.length > 6 ||
+    assetIds.some((assetId) => typeof assetId !== "string" || !ObjectId.isValid(assetId))
+  ) {
+    return null;
+  }
+
+  const uniqueIds = [...new Set(assetIds)];
+  if (uniqueIds.length !== assetIds.length) return null;
+
+  const assets = await db
+    .collection("vendorAssets")
+    .find({
+      _id: { $in: uniqueIds.map((assetId) => new ObjectId(assetId)) },
+      vendorId,
+    })
+    .project({ _id: 1 })
+    .toArray();
+
+  return assets.length === uniqueIds.length ? uniqueIds : null;
+}
+
+function readVendorServiceInput(body) {
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  const category = typeof body?.category === "string" ? body.category : "";
+  const description =
+    typeof body?.description === "string" ? body.description.trim() : "";
+  const location = typeof body?.location === "string" ? body.location.trim() : "";
+  const priceBdt = Number(body?.priceBdt);
+  const availability = body?.availability ?? "active";
+
+  if (
+    !name ||
+    name.length > 140 ||
+    !vendorServiceCategories.includes(category) ||
+    !description ||
+    description.length > 5000 ||
+    !location ||
+    location.length > 200 ||
+    !Number.isFinite(priceBdt) ||
+    priceBdt <= 0 ||
+    priceBdt > 100000000 ||
+    !["active", "paused", "hidden"].includes(availability)
+  ) {
+    return null;
+  }
+
+  return { name, category, description, location, priceBdt, availability };
+}
+
+function formatPrice(priceBdt) {
+  return `BDT ${new Intl.NumberFormat("en-BD").format(priceBdt)}`;
+}
+
+function hasValidImageSignature(data, contentType) {
+  if (contentType === "image/jpeg") {
+    return data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+  }
+  if (contentType === "image/png") {
+    return data.subarray(0, 8).equals(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+  }
+  return (
+    contentType === "image/webp" &&
+    data.length >= 12 &&
+    data.toString("ascii", 0, 4) === "RIFF" &&
+    data.toString("ascii", 8, 12) === "WEBP"
+  );
+}
+
 app.get("/api/services", async (_req, res) => {
   const services = await db
     .collection("services")
-    .find({ isActive: { $ne: false } })
+    .find(publicServiceFilter())
     .sort({ featured: -1, name: 1 })
     .toArray();
 
@@ -205,6 +443,7 @@ app.post("/api/customer/bookings", async (req, res) => {
     customerId: customer.id,
     customerName: customer.name,
     customerEmail: customer.email,
+    vendorId: service.vendorId ?? null,
     serviceId: service.id ?? service._id.toString(),
     service: {
       ...serializeService(service),
@@ -312,7 +551,7 @@ app.get("/api/customer/favorites", async (req, res) => {
     .find({
       $and: [
         { $or: serviceQueries },
-        { isActive: { $ne: false } },
+        publicServiceFilter(),
       ],
     })
     .toArray();
@@ -377,6 +616,477 @@ app.delete("/api/customer/favorites/:serviceId", async (req, res) => {
   res.status(204).end();
 });
 
+app.post(
+  "/api/vendor/assets",
+  express.raw({ type: ["image/jpeg", "image/png", "image/webp"], limit: "5mb" }),
+  async (req, res) => {
+    const vendor = await getVendor(req, res);
+    if (!vendor) return;
+
+    const contentType = req.headers["content-type"];
+    if (
+      !["image/jpeg", "image/png", "image/webp"].includes(contentType) ||
+      !Buffer.isBuffer(req.body) ||
+      req.body.length === 0 ||
+      !hasValidImageSignature(req.body, contentType)
+    ) {
+      res.status(415).json({ error: "Upload a JPG, PNG, or WebP image." });
+      return;
+    }
+
+    const result = await db.collection("vendorAssets").insertOne({
+      vendorId: vendor.id,
+      contentType,
+      data: req.body,
+      createdAt: new Date(),
+    });
+
+    const assetId = result.insertedId.toString();
+    res.status(201).json({ assetId, url: assetUrl(assetId) });
+  },
+);
+
+app.get("/api/vendor/assets/:assetId", async (req, res) => {
+  const id = parseBookingId(req.params.assetId);
+  if (!id) {
+    res.status(404).json({ error: "Image not found." });
+    return;
+  }
+
+  const asset = await db.collection("vendorAssets").findOne({ _id: id });
+  if (!asset) {
+    res.status(404).json({ error: "Image not found." });
+    return;
+  }
+
+  const binary = asset.data;
+  const data = Buffer.isBuffer(binary)
+    ? binary
+    : Buffer.from(
+        binary.buffer.subarray(
+          0,
+          typeof binary.position === "number"
+            ? binary.position
+            : binary.buffer.length,
+        ),
+      );
+
+  res
+    .type(asset.contentType)
+    .set("Cache-Control", "public, max-age=31536000, immutable")
+    .send(data);
+});
+
+app.get("/api/vendor/profile", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+  res.json(await getVendorProfile(vendor));
+});
+
+app.put("/api/vendor/profile", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+
+  const body = req.body ?? {};
+  const ownerName =
+    typeof body.ownerName === "string" ? body.ownerName.trim() : "";
+  const phoneNumber =
+    typeof body.phoneNumber === "string" ? body.phoneNumber.trim() : "";
+  const businessName =
+    typeof body.businessName === "string" ? body.businessName.trim() : "";
+  const category = typeof body.category === "string" ? body.category : "";
+  const location = typeof body.location === "string" ? body.location.trim() : "";
+  const description =
+    typeof body.description === "string" ? body.description.trim() : "";
+  const profileImageAssetId = body.profileImageAssetId ?? null;
+  const businessLogoAssetId = body.businessLogoAssetId ?? null;
+  const imageAssetIds = [profileImageAssetId, businessLogoAssetId].filter(Boolean);
+
+  if (
+    !ownerName ||
+    ownerName.length > 120 ||
+    !/^[+()\d.\s-]{7,25}$/.test(phoneNumber) ||
+    !businessName ||
+    businessName.length > 160 ||
+    !vendorServiceCategories.includes(category) ||
+    !location ||
+    location.length > 200 ||
+    description.length > 5000 ||
+    (profileImageAssetId !== null &&
+      (typeof profileImageAssetId !== "string" ||
+        !ObjectId.isValid(profileImageAssetId))) ||
+    (businessLogoAssetId !== null &&
+      (typeof businessLogoAssetId !== "string" ||
+        !ObjectId.isValid(businessLogoAssetId))) ||
+    imageAssetIds.some(
+      (assetId) => typeof assetId !== "string" || !ObjectId.isValid(assetId),
+    )
+  ) {
+    res.status(400).json({ error: "Enter valid vendor and business details." });
+    return;
+  }
+
+  if (imageAssetIds.length) {
+    const ownedAssets = await db
+      .collection("vendorAssets")
+      .countDocuments({
+        _id: { $in: imageAssetIds.map((assetId) => new ObjectId(assetId)) },
+        vendorId: vendor.id,
+      });
+    if (ownedAssets !== new Set(imageAssetIds).size) {
+      res.status(400).json({ error: "Select images uploaded to this account." });
+      return;
+    }
+  }
+
+  await db.collection("vendorProfiles").updateOne(
+    { vendorId: vendor.id },
+    {
+      $set: {
+        ownerName,
+        phoneNumber,
+        businessName,
+        category,
+        location,
+        description,
+        profileImageAssetId,
+        businessLogoAssetId,
+        updatedAt: new Date(),
+      },
+      $setOnInsert: {
+        vendorId: vendor.id,
+        plan: "free",
+        createdAt: new Date(),
+      },
+    },
+    { upsert: true },
+  );
+
+  res.json(await getVendorProfile(vendor));
+});
+
+app.get("/api/vendor/subscription", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+  res.json(await getVendorSubscription(vendor));
+});
+
+app.patch("/api/vendor/subscription", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+  if (req.body?.plan !== "free") {
+    res.status(501).json({
+      error: "Premium checkout is not configured. No payment was made.",
+    });
+    return;
+  }
+
+  const currentSubscription = await getVendorSubscription(vendor);
+  if (
+    !canDowngradeVendorPlan(
+      currentSubscription.serviceSlotsUsed,
+      currentSubscription.currentPlan,
+    )
+  ) {
+    res.status(409).json({
+      error: `Reduce your services to ${freeServiceLimit} or fewer before downgrading.`,
+    });
+    return;
+  }
+
+  await db.collection("vendorProfiles").updateOne(
+    { vendorId: vendor.id },
+    {
+      $set: { plan: "free", updatedAt: new Date() },
+      $setOnInsert: { vendorId: vendor.id, createdAt: new Date() },
+    },
+    { upsert: true },
+  );
+
+  res.json(await getVendorSubscription(vendor));
+});
+
+app.get("/api/vendor/services", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+
+  const services = await db
+    .collection("services")
+    .find({ vendorId: vendor.id })
+    .sort({ createdAt: -1 })
+    .toArray();
+  res.json(services.map(serializeVendorService));
+});
+
+app.get("/api/vendor/services/:serviceId", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+
+  const service = await db.collection("services").findOne({
+    $and: [serviceIdQuery(req.params.serviceId), { vendorId: vendor.id }],
+  });
+  if (!service || !canManageVendorService(service, vendor.id)) {
+    res.status(404).json({ error: "Service not found." });
+    return;
+  }
+
+  res.json(serializeVendorService(service));
+});
+
+app.post("/api/vendor/services", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+
+  const input = readVendorServiceInput(req.body);
+  if (!input) {
+    res.status(400).json({ error: "Enter valid service details and pricing." });
+    return;
+  }
+
+  const imageAssetIds = await getOwnedAssets(
+    vendor.id,
+    req.body?.imageAssetIds,
+  );
+  if (!imageAssetIds) {
+    res.status(400).json({
+      error: "Upload between one and six service images before submitting.",
+    });
+    return;
+  }
+
+  const profile = await getVendorProfile(vendor);
+  if (!profile.businessName) {
+    res.status(409).json({
+      error: "Complete your business profile before submitting a service.",
+    });
+    return;
+  }
+
+  const services = db.collection("services");
+  const usedSlots = await services.countDocuments({ vendorId: vendor.id });
+  if (!canCreateVendorService(usedSlots, profile.plan)) {
+    res.status(409).json({
+      error: `Your ${profile.plan} plan allows ${profile.plan === "premium" ? premiumServiceLimit : freeServiceLimit} services. Manage your plan to add another.`,
+    });
+    return;
+  }
+
+  const now = new Date();
+  const imageUrls = imageAssetIds.map(assetUrl);
+  const service = {
+    vendorId: vendor.id,
+    vendor: profile.businessName,
+    initials: initialsFor(profile.businessName),
+    category: input.category,
+    name: input.name,
+    description: input.description,
+    location: input.location,
+    price: formatPrice(input.priceBdt),
+    priceBdt: input.priceBdt,
+    image: imageUrls[0],
+    gallery: imageUrls.slice(1),
+    imageAssetIds,
+    approvalStatus: "pending",
+    availability: input.availability,
+    isActive: false,
+    featured: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const result = await services.insertOne(service);
+  res
+    .status(201)
+    .json(serializeVendorService({ ...service, _id: result.insertedId }));
+});
+
+app.put("/api/vendor/services/:serviceId", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+
+  const services = db.collection("services");
+  const existing = await services.findOne({
+    $and: [serviceIdQuery(req.params.serviceId), { vendorId: vendor.id }],
+  });
+  if (!existing || !canManageVendorService(existing, vendor.id)) {
+    res.status(404).json({ error: "Service not found." });
+    return;
+  }
+
+  const input = readVendorServiceInput(req.body);
+  if (!input) {
+    res.status(400).json({ error: "Enter valid service details and pricing." });
+    return;
+  }
+
+  const imageAssetIds = await getOwnedAssets(
+    vendor.id,
+    req.body?.imageAssetIds,
+  );
+  if (!imageAssetIds) {
+    res.status(400).json({
+      error: "Upload between one and six service images before submitting.",
+    });
+    return;
+  }
+
+  const imageUrls = imageAssetIds.map(assetUrl);
+  const materialChange =
+    existing.name !== input.name ||
+    existing.category !== input.category ||
+    existing.description !== input.description ||
+    existing.location !== input.location ||
+    existing.priceBdt !== input.priceBdt ||
+    JSON.stringify(existing.imageAssetIds ?? []) !== JSON.stringify(imageAssetIds);
+  const approvalStatus = materialChange
+    ? "pending"
+    : existing.approvalStatus ?? "approved";
+  const updatedAt = new Date();
+
+  await services.updateOne(
+    { _id: existing._id, vendorId: vendor.id },
+    {
+      $set: {
+        vendor: existing.vendor,
+        category: input.category,
+        name: input.name,
+        description: input.description,
+        location: input.location,
+        price: formatPrice(input.priceBdt),
+        priceBdt: input.priceBdt,
+        image: imageUrls[0],
+        gallery: imageUrls.slice(1),
+        imageAssetIds,
+        availability: input.availability,
+        approvalStatus,
+        isActive: approvalStatus === "approved" && input.availability === "active",
+        updatedAt,
+      },
+    },
+  );
+
+  res.json(
+    serializeVendorService({
+      ...existing,
+      ...input,
+      price: formatPrice(input.priceBdt),
+      priceBdt: input.priceBdt,
+      image: imageUrls[0],
+      gallery: imageUrls.slice(1),
+      imageAssetIds,
+      approvalStatus,
+      isActive: approvalStatus === "approved" && input.availability === "active",
+      updatedAt,
+    }),
+  );
+});
+
+app.delete("/api/vendor/services/:serviceId", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+
+  const services = db.collection("services");
+  const existing = await services.findOne({
+    $and: [serviceIdQuery(req.params.serviceId), { vendorId: vendor.id }],
+  });
+  if (!existing || !canManageVendorService(existing, vendor.id)) {
+    res.status(404).json({ error: "Service not found." });
+    return;
+  }
+
+  await services.deleteOne({ _id: existing._id, vendorId: vendor.id });
+  res.status(204).end();
+});
+
+app.get("/api/vendor/bookings", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+
+  const bookings = await db
+    .collection("bookings")
+    .find({ vendorId: vendor.id })
+    .sort({ requestedAt: -1 })
+    .toArray();
+  res.json(bookings.map(serializeBooking));
+});
+
+app.patch("/api/vendor/bookings/:bookingId/status", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+
+  const id = parseBookingId(req.params.bookingId);
+  if (!id) {
+    res.status(404).json({ error: "Booking not found." });
+    return;
+  }
+
+  const status = req.body?.status;
+  if (status !== "accepted" && status !== "rejected") {
+    res.status(400).json({ error: "Choose an accepted or rejected status." });
+    return;
+  }
+
+  const bookings = db.collection("bookings");
+  const booking = await bookings.findOne({ _id: id, vendorId: vendor.id });
+  if (!booking) {
+    res.status(404).json({ error: "Booking not found." });
+    return;
+  }
+  if (!canVendorUpdateBooking(booking, vendor.id, status)) {
+    res.status(409).json({
+      error: "Only pending bookings for your services can be updated.",
+    });
+    return;
+  }
+
+  const updatedAt = new Date();
+  const result = await bookings.updateOne(
+    { _id: id, vendorId: vendor.id, status: "pending" },
+    { $set: { status, updatedAt } },
+  );
+  if (result.modifiedCount !== 1) {
+    res.status(409).json({ error: "This booking can no longer be updated." });
+    return;
+  }
+
+  res.json(serializeBooking({ ...booking, status, updatedAt }));
+});
+
+app.get("/api/vendor/dashboard", async (req, res) => {
+  const vendor = await getVendor(req, res);
+  if (!vendor) return;
+
+  const [services, bookings, subscription, profile] = await Promise.all([
+    db
+      .collection("services")
+      .find({ vendorId: vendor.id })
+      .sort({ createdAt: -1 })
+      .toArray(),
+    db
+      .collection("bookings")
+      .find({ vendorId: vendor.id })
+      .sort({ requestedAt: -1 })
+      .toArray(),
+    getVendorSubscription(vendor),
+    getVendorProfile(vendor),
+  ]);
+
+  res.json({
+    profile,
+    subscription,
+    statistics: {
+      totalServices: services.length,
+      activeServices: services.filter(isPublicService).length,
+      pendingBookings: bookings.filter((booking) => booking.status === "pending")
+        .length,
+      acceptedBookings: bookings.filter(
+        (booking) => booking.status === "accepted",
+      ).length,
+    },
+    recentServices: services.slice(0, 5).map(serializeVendorService),
+    recentBookings: bookings.slice(0, 5).map(serializeBooking),
+  });
+});
+
 app.get("/", (req, res) => {
   res.send("WedPlan Backend Server is Running!");
 });
@@ -387,7 +1097,15 @@ app.use((error, _req, res, next) => {
     next(error);
     return;
   }
-  res.status(500).json({ error: "The request could not be completed." });
+  const status = error.status === 413 ? 413 : 500;
+  res
+    .status(status)
+    .json({
+      error:
+        status === 413
+          ? "Images must be 5 MB or smaller."
+          : "The request could not be completed.",
+    });
 });
 
 app.listen(port, () => {
