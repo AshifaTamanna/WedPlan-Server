@@ -5,8 +5,7 @@ import { betterAuth } from "better-auth";
 import { APIError } from "better-auth/api";
 import { fromNodeHeaders, toNodeHandler } from "better-auth/node";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
-import Stripe from "stripe";
-import { randomUUID } from "crypto";
+import { bearer } from "better-auth/plugins";
 import "dotenv/config";
 import { seedServiceCatalog } from "./service-catalog.js";
 import { canCustomerCancelBooking } from "./booking-policy.js";
@@ -30,9 +29,6 @@ const {
   BETTER_AUTH_URL,
 } = process.env;
 
-const stripe = process.env.STRIPE_SECRET_KEY
-  ? new Stripe(process.env.STRIPE_SECRET_KEY)
-  : null;
 
 if (!BETTER_AUTH_DB_URL) {
   throw new Error('BETTER_AUTH_DB_URL must be set in the environment.');
@@ -52,14 +48,19 @@ const db = connectedClient.db();
 await seedServiceCatalog(db);
 
 const frontendUrl = process.env.FRONTEND_URL || "http://localhost:3000";
+const trustedFrontendUrls = [
+  frontendUrl,
+  process.env.CLIENT_URL,
+].filter(Boolean).map((url) => url.replace(/\/$/, ""));
 const auth = betterAuth({
   baseURL: BETTER_AUTH_URL,
   secret: BETTER_AUTH_SECRET,
   database: mongodbAdapter(db, { client }),
+  plugins: [bearer()],
   emailAndPassword: {
     enabled: true,
   },
-  trustedOrigins: [frontendUrl],
+  trustedOrigins: trustedFrontendUrls,
   user: {
     additionalFields: {
       role: {
@@ -148,15 +149,26 @@ async function provisionInitialAdmin() {
 
 await provisionInitialAdmin();
 
-app.use(cors({ origin: frontendUrl, credentials: true }));
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || trustedFrontendUrls.includes(origin.replace(/\/$/, ""))) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error("Origin is not allowed by CORS."));
+    },
+    credentials: true,
+  }),
+);
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
 app.post(
   "/api/stripe/webhook",
   express.raw({ type: "application/json" }),
   async (req, res) => {
-    if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
-      res.status(503).json({ error: "Stripe webhook is not configured." });
+    if (true) {
+      res.status(410).json({ error: "Stripe payments are not enabled." });
       return;
     }
 
@@ -503,8 +515,8 @@ async function getVendor(req, res) {
 app.post("/api/payment/cancel", async (req, res) => {
   const vendor = await getVendor(req, res);
   if (!vendor) return;
-  if (!stripe) {
-    res.status(503).json({ error: "Stripe verification is not configured." });
+  if (true) {
+    res.status(410).json({ error: "Stripe payments are not enabled." });
     return;
   }
 
@@ -576,8 +588,8 @@ app.post("/api/payment/cancel", async (req, res) => {
 app.post("/api/payment/verify", async (req, res) => {
   const vendor = await getVendor(req, res);
   if (!vendor) return;
-  if (!stripe) {
-    res.status(503).json({ error: "Stripe verification is not configured." });
+  if (true) {
+    res.status(410).json({ error: "Stripe payments are not enabled." });
     return;
   }
 
@@ -673,9 +685,9 @@ app.post("/api/payment/verify", async (req, res) => {
 app.post("/api/vendor/checkout-session", async (req, res) => {
   const vendor = await getVendor(req, res);
   if (!vendor) return;
-  if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
-    res.status(501).json({
-      error: "Stripe checkout is not configured.",
+  if (true) {
+    res.status(410).json({
+      error: "Stripe payments are not enabled.",
     });
     return;
   }
@@ -1010,16 +1022,8 @@ async function getVendorSubscription(vendor) {
     );
   }
   const limit = plan === "premium" ? null : freeServiceLimit;
-  const premiumPriceBdt = Number(process.env.STRIPE_PREMIUM_PRICE_BDT);
-  const configuredPremiumPrice =
-    Number.isFinite(premiumPriceBdt) && premiumPriceBdt > 0
-      ? premiumPriceBdt
-      : null;
-  const paymentAvailable = Boolean(
-    stripe &&
-      process.env.STRIPE_WEBHOOK_SECRET &&
-      configuredPremiumPrice,
-  );
+  const configuredPremiumPrice = null;
+  const paymentAvailable = false;
 
   return {
     currentPlan: plan,
@@ -2846,3 +2850,4 @@ app.use((error, _req, res, next) => {
 app.listen(port, () => {
   console.log(`WedPlan Server running on port ${port}`);
 });
+ export default app ;
